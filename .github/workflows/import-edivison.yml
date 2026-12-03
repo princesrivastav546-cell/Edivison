@@ -1,0 +1,21 @@
+name: Import Edivison code
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and extract source
+        run: |
+          curl -fsSL -o /tmp/edivison-source.zip "https://muse.ai/files/1370685476137587/4700639766884148/yoibbwcyvs5heyf1c5jnn27v/edivison-source.zip"
+          unzip -o /tmp/edivison-source.zip
+      - name: Commit code
+        run: |
+          git config user.name "princesrivastav546-cell"
+          git config user.email "princesrivastav546@gmail.com"
+          git add -A
+          git commit -m "Edivison v1.0.0"
+          git push origin main
