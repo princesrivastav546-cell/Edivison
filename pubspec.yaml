@@ -1,0 +1,41 @@
+name: edivison
+description: "Edivison — a simple, VN-style video editor for Android. Trim, split, filters, text, music, speed, stickers and 1080p export. Free, no account, no watermark."
+publish_to: "none"
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.10.0 <4.0.0"
+  flutter: ">=3.35.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # Video preview
+  video_player: ^2.9.0
+  # Pick videos from the gallery (uses the Android photo picker, no permission needed)
+  image_picker: ^1.1.2
+  # Pick background music / audio files
+  file_picker: ^8.0.0
+  path_provider: ^2.1.0
+  path: ^1.9.0
+  # Runtime permission requests (audio files on Android 13+)
+  permission_handler: ^11.0.0
+  # Save the exported video to the Gallery
+  gal: ^2.0.0
+
+  # Video processing / export (FFmpeg 8.1.2).
+  # ffmpeg_kit_flutter (arthenica) is archived and no longer maintained, so this
+  # project uses the maintained community fork ffmpeg_kit_flutter_new.
+  # The base package is the Full-GPL variant: it bundles libx264, which the
+  # exporter uses for H.264 encoding. Because of that, Edivison is
+  # distributed under GPL-3.0 — its source code is public on GitHub.
+  ffmpeg_kit_flutter_new: ^4.7.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

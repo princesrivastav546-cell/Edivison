@@ -1,0 +1,42 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.buildlog/
+.history
+.svn/
+migrate_working_dir/
+
+# IntelliJ related
+*.iml
+*.ipr
+*.iws
+.idea/
+
+# Flutter / Dart
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+.packages
+.pub-cache/
+.pub/
+build/
+doc/api/
+
+# Android
+local.properties
+android/key.properties
+*.jks
+*.keystore
+android/app/debug
+android/app/profile
+android/app/release
+
+# VS Code
+.vscode/
+
+# Flutter SDK downloaded for local verification (not part of the app)
+.flutter-sdk/
