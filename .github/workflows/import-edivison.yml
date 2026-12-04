@@ -19,3 +19,4 @@ jobs:
           git add -A
           git commit -m "Edivison v1.0.0"
           git push origin main
+          rm -f .github/workflows/build-apk.yml
