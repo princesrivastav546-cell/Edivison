@@ -1,12 +1,12 @@
 import '../models/project.dart';
-import 'ffmpeg_service.dart';
+import 'media_service.dart';
 
 /// Per-clip waveform images for the timeline.
 ///
-/// The editor asks for one waveform per clip (via [FfmpegService.makeWaveform]
+/// The editor asks for one waveform per clip (via [MediaService.makeWaveform]
 /// — the same extraction the single-clip strip used) and the timeline maps
 /// taps to the clip under the finger. A clip whose audio cannot be rendered
-/// (silent video, or FFmpeg failure) gets a null entry and the timeline
+/// (silent video, or a probe failure) gets a null entry and the timeline
 /// draws a flat line for it instead of a misleading stretched waveform.
 class WaveformService {
   WaveformService._();
@@ -14,7 +14,7 @@ class WaveformService {
   /// Waveform image path for one clip, or null when it cannot be rendered.
   static Future<String?> waveformForClip(VideoClip clip) async {
     try {
-      return await FfmpegService.makeWaveform(clip.path);
+      return await MediaService.makeWaveform(clip.path);
     } catch (_) {
       return null;
     }

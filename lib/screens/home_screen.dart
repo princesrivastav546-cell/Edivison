@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
 import '../models/project.dart';
-import '../services/ffmpeg_service.dart';
+import '../services/media_service.dart';
 import '../services/project_store.dart';
 import '../theme.dart';
 import 'editor_screen.dart';
@@ -62,7 +62,7 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (_) {
       // Fall back to the picked path if the copy fails.
     }
-    final duration = await FfmpegService.getDurationMs(videoPath) ?? 0;
+    final duration = await MediaService.getDurationMs(videoPath) ?? 0;
     if (duration <= 0) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -72,7 +72,7 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
     final clip = VideoClip(path: videoPath, durationMs: duration);
-    clip.thumbnailPath = await FfmpegService.makeThumbnail(
+    clip.thumbnailPath = await MediaService.makeThumbnail(
       videoPath,
       (duration / 2).round(),
     );

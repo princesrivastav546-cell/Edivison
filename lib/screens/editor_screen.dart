@@ -17,10 +17,10 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/project.dart';
 import '../services/export_foreground.dart';
-import '../services/ffmpeg_service.dart';
+import '../services/media_service.dart';
 import '../services/project_store.dart';
 import '../services/undo_stack.dart';
-import '../services/video_export.dart';
+import '../services/hardware_export.dart';
 import '../services/waveform_service.dart';
 import '../theme.dart';
 import '../widgets/timeline_widget.dart';
@@ -577,7 +577,7 @@ class _EditorScreenState extends State<EditorScreen> {
       final clip = project.clips[i];
       if (clip.thumbnailPath == null ||
           !File(clip.thumbnailPath!).existsSync()) {
-        final thumb = await FfmpegService.makeThumbnail(
+        final thumb = await MediaService.makeThumbnail(
           clip.path,
           (clip.durationMs / 2).round(),
         );
@@ -592,7 +592,7 @@ class _EditorScreenState extends State<EditorScreen> {
       final span = clip.trimEndMs - clip.trimStartMs;
       for (final frac in <double>[0.25, 0.5, 0.75]) {
         final at = clip.trimStartMs + (span * frac).round();
-        final thumb = await FfmpegService.makeThumbnail(clip.path, at);
+        final thumb = await MediaService.makeThumbnail(clip.path, at);
         if (thumb != null) frames.add(thumb);
       }
       if (frames.isNotEmpty && mounted) {
@@ -616,14 +616,14 @@ class _EditorScreenState extends State<EditorScreen> {
     } catch (_) {
       // Fall back to the picked path if the copy fails.
     }
-    final duration = await FfmpegService.getDurationMs(videoPath) ?? 0;
+    final duration = await MediaService.getDurationMs(videoPath) ?? 0;
     if (duration <= 0) {
       _snack('Could not read that video.');
       return;
     }
     _pushUndo();
     final clip = VideoClip(path: videoPath, durationMs: duration);
-    clip.thumbnailPath = await FfmpegService.makeThumbnail(
+    clip.thumbnailPath = await MediaService.makeThumbnail(
       videoPath,
       (duration / 2).round(),
     );
@@ -651,7 +651,7 @@ class _EditorScreenState extends State<EditorScreen> {
       // Fall back to the picked path if the copy fails.
     }
     if (kind == 'video') {
-      final duration = await FfmpegService.getDurationMs(mediaPath) ?? 0;
+      final duration = await MediaService.getDurationMs(mediaPath) ?? 0;
       if (duration <= 0) {
         _snack('Could not read that video.');
         return;
@@ -877,7 +877,7 @@ class _EditorScreenState extends State<EditorScreen> {
       'detached_${DateTime.now().millisecondsSinceEpoch}.m4a',
     );
     _snack('Extracting audio…');
-    final ok = await FfmpegService.extractAudio(clip.path, out);
+    final ok = await MediaService.extractAudio(clip.path, out);
     if (!ok || !File(out).existsSync()) {
       _snack('Could not extract audio from this clip.');
       return;
@@ -903,7 +903,7 @@ class _EditorScreenState extends State<EditorScreen> {
 
   /// Progress line for the export sheet: percent + elapsed time + ETA
   /// once rendering has started, and a "still rendering" reassurance
-  /// when no FFmpeg stats have arrived for >10 s so a slow render on a
+  /// when no progress events have arrived for >10 s so a slow render on a
   /// low-end phone does not look frozen at 0%.
   static String _progressLabel({
     required double progress,
@@ -938,7 +938,8 @@ class _EditorScreenState extends State<EditorScreen> {
     var resolution = project.exportHeight;
     var fps = project.exportFps;
     var bitrateKbps = project.exportBitrateKbps;
-    // 'quality' = x264 veryfast + lanczos (default); 'fast' = ultrafast.
+    // 'quality' = the chosen bitrate (default); 'fast' = 60% of the
+    // chosen bitrate (min 2000 kbps), passed as a bitrate override.
     var speed = 'quality';
     var progress = 0.0;
     var done = false;
@@ -955,7 +956,7 @@ class _EditorScreenState extends State<EditorScreen> {
     StateSetter? dialogSetState;
 
     /// One export run. [fastRetry] re-runs the same edits cheaper
-    /// (720p + ultrafast + bilinear) without changing the saved project.
+    /// (720p) without changing the saved project.
     Future<void> runExport({required bool fastRetry}) async {
       if (!fastRetry) {
         project.exportHeight = resolution;
@@ -975,12 +976,12 @@ class _EditorScreenState extends State<EditorScreen> {
       });
       if (mounted) setState(() => _exporting = true);
 
-      // Preflight: fail fast with a plain message if FFmpeg cannot
-      // start on this phone at all. Skipped on a fast retry — the
-      // first attempt already proved FFmpeg starts.
+      // Preflight: fail fast with a plain message if the hardware
+      // encoder cannot start on this phone at all. Skipped on a fast
+      // retry — the first attempt already proved the encoder starts.
       if (!fastRetry) {
         try {
-          await VideoExporter.preflight();
+          await HardwareExporter.preflight();
         } on ExportException catch (e) {
           dialogSetState?.call(() {
             checking = false;
@@ -1010,12 +1011,17 @@ class _EditorScreenState extends State<EditorScreen> {
         (_) => dialogSetState?.call(() {}),
       );
       try {
-        final file = await VideoExporter.export(
+        // 'fast' speed renders at a lower bitrate (60% of the chosen
+        // bitrate, min 2000 kbps); 'quality' uses the chosen bitrate.
+        // When no bitrate is chosen (Auto = engine default) there is
+        // nothing to lower, so no override is passed. A fast retry
+        // only drops the height to 720p.
+        final bitrateOverride = speed == 'fast' && bitrateKbps > 0
+            ? math.max(2000, (bitrateKbps * 0.6).round())
+            : null;
+        final file = await HardwareExporter.export(
           project,
-          preset: fastRetry
-              ? 'ultrafast'
-              : (speed == 'fast' ? 'ultrafast' : 'veryfast'),
-          scaleFlags: fastRetry ? 'bilinear' : 'lanczos',
+          bitrateKbpsOverride: bitrateOverride,
           heightOverride: fastRetry ? 720 : null,
           onProgress: (p) {
             progress = p;
@@ -1082,7 +1088,7 @@ class _EditorScreenState extends State<EditorScreen> {
         return StatefulBuilder(
           builder: (context, setState) {
             dialogSetState = setState;
-            final busy = _exporting || VideoExporter.isExporting;
+            final busy = _exporting || HardwareExporter.isExporting;
             return Padding(
               padding: EdgeInsets.only(
                 left: 20,
@@ -1096,7 +1102,7 @@ class _EditorScreenState extends State<EditorScreen> {
                 children: [
                   const PanelTitle('Export video'),
                   const Text(
-                    'The video is rendered on your phone with FFmpeg. '
+                    'The video is rendered on your phone with the hardware video engine. '
                     '1080p takes longer on big videos — keep the app open.',
                     style: TextStyle(
                       color: EdivisonTheme.textMuted,
@@ -1323,7 +1329,7 @@ class _EditorScreenState extends State<EditorScreen> {
                           : () => runExport(fastRetry: true),
                       icon: const Icon(Icons.bolt, size: 18),
                       label: const Text(
-                        'Retry faster (720p + ultrafast)',
+                        'Retry faster (720p)',
                       ),
                     ),
                   ],
@@ -1345,7 +1351,7 @@ class _EditorScreenState extends State<EditorScreen> {
                           onPressed: cancelling
                               ? null
                               : () {
-                                  VideoExporter.cancelExport();
+                                  HardwareExporter.cancelExport();
                                   dialogSetState?.call(() {
                                     cancelling = true;
                                   });
@@ -2244,7 +2250,7 @@ class _EditorScreenState extends State<EditorScreen> {
       return;
     }
     _overlayThumbPending.add(item.path);
-    final thumb = await FfmpegService.makeThumbnail(item.path, 0);
+    final thumb = await MediaService.makeThumbnail(item.path, 0);
     _overlayThumbPending.remove(item.path);
     if (thumb != null && mounted) {
       setState(() => _overlayThumbs[item.path] = thumb);

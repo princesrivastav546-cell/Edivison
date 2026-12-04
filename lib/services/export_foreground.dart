@@ -2,14 +2,14 @@ import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
 /// Runs the export inside a foreground service so Android does not kill
 /// it when the app is backgrounded, and shows a progress notification
-/// (P0-5). The actual FFmpeg work still runs in [VideoExporter]; this
+/// (P0-5). The actual export work still runs in [HardwareExporter]; this
 /// class only owns the service + notification lifecycle.
 ///
 /// Usage (from the export UI):
 /// ```dart
 /// await ExportForeground.start(title: 'Exporting video…');
 /// try {
-///   await VideoExporter.export(project,
+///   await HardwareExporter.export(project,
 ///       onProgress: (p) => ExportForeground.updateProgress(p));
 /// } finally {
 ///   await ExportForeground.stop();

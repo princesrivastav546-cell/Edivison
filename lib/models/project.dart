@@ -336,8 +336,8 @@ class TextOverlay {
   String fontFamily;
 
   /// 'none' | 'fade' | 'slideUp' | 'slideLeft' | 'pop' | 'typewriter'.
-  /// 'typewriter' is rendered as an opacity fade-in at export (FFmpeg
-  /// drawtext cannot reveal text character by character).
+  /// 'typewriter' is rendered as an opacity fade-in at export (the
+  /// hardware text renderer cannot reveal text character by character).
   String animation;
 
   /// Animation keyframes; times are offsets from [startMs]. See [Keyframe].
@@ -373,7 +373,7 @@ class TextOverlay {
 }
 
 /// An emoji sticker placed on the video. Rendered to a PNG at export time
-/// (see StickerRenderer) and composited with FFmpeg's overlay filter.
+/// (see StickerRenderer) and composited by the hardware engine.
 /// [x] / [y] are the CENTRE of the sticker as fractions of the frame.
 class StickerItem {
   StickerItem({
@@ -473,20 +473,20 @@ class OverlayItem {
       );
 }
 
-/// A colour filter preset. [ffmpegFilter] is the FFmpeg video filter applied
-/// at export. [previewMatrix] approximates the same look in the app preview
-/// with a ColorFiltered widget (the real filter is only applied on export).
+/// A colour filter preset. [previewMatrix] is the look as a 4x5
+/// row-major colour matrix (20 floats, values in 0..255 colour space):
+/// the app preview applies it with a ColorFiltered widget, and export
+/// applies the same matrix (scaled by intensity and composed with the
+/// global adjustments — see [combinedMatrix]) in the hardware engine.
 class FilterPreset {
   const FilterPreset({
     required this.id,
     required this.name,
-    required this.ffmpegFilter,
     required this.previewMatrix,
   });
 
   final String id;
   final String name;
-  final String ffmpegFilter;
   final List<double> previewMatrix;
 
   static const List<double> _identity = <double>[
@@ -500,13 +500,11 @@ class FilterPreset {
     FilterPreset(
       id: 'none',
       name: 'None',
-      ffmpegFilter: '',
       previewMatrix: _identity,
     ),
     FilterPreset(
       id: 'bright',
       name: 'Bright',
-      ffmpegFilter: 'eq=brightness=0.12:contrast=1.05:saturation=1.1',
       previewMatrix: <double>[
         1.1, 0, 0, 0, 28, //
         0, 1.1, 0, 0, 28, //
@@ -519,7 +517,6 @@ class FilterPreset {
       name: 'Warm',
       // Lower Kelvin = warmer. (Was 6500 before, which is neutral and
       // made "Warm" do almost nothing while "Cool" warmed the video.)
-      ffmpegFilter: 'eq=brightness=0.02:saturation=1.25,colortemperature=temperature=4500',
       previewMatrix: <double>[
         1.15, 0, 0, 0, 12, //
         0, 1.02, 0, 0, 0, //
@@ -531,7 +528,6 @@ class FilterPreset {
       id: 'cool',
       name: 'Cool',
       // Higher Kelvin = cooler.
-      ffmpegFilter: 'eq=brightness=0.02:saturation=1.15,colortemperature=temperature=8000',
       previewMatrix: <double>[
         0.9, 0, 0, 0, 0, //
         0, 1.0, 0, 0, 0, //
@@ -542,7 +538,6 @@ class FilterPreset {
     FilterPreset(
       id: 'vivid',
       name: 'Vivid',
-      ffmpegFilter: 'eq=contrast=1.15:saturation=1.6',
       previewMatrix: <double>[
         1.25, 0, 0, 0, -10, //
         0, 1.25, 0, 0, -10, //
@@ -553,7 +548,6 @@ class FilterPreset {
     FilterPreset(
       id: 'mono',
       name: 'Mono',
-      ffmpegFilter: 'hue=s=0',
       previewMatrix: <double>[
         0.33, 0.33, 0.33, 0, 0, //
         0.33, 0.33, 0.33, 0, 0, //
@@ -564,7 +558,6 @@ class FilterPreset {
     FilterPreset(
       id: 'sepia',
       name: 'Sepia',
-      ffmpegFilter: 'colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131',
       previewMatrix: <double>[
         0.393, 0.769, 0.189, 0, 0, //
         0.349, 0.686, 0.168, 0, 0, //
@@ -575,7 +568,6 @@ class FilterPreset {
     FilterPreset(
       id: 'faded',
       name: 'Faded',
-      ffmpegFilter: 'eq=brightness=0.08:contrast=0.85:saturation=0.8',
       previewMatrix: <double>[
         0.9, 0, 0, 0, 35, //
         0, 0.9, 0, 0, 35, //
@@ -587,12 +579,129 @@ class FilterPreset {
 
   static FilterPreset byId(String id) =>
       all.firstWhere((f) => f.id == id, orElse: () => all.first);
+
+  /// The colour matrix the hardware engine applies for one clip: the
+  /// clip's [preset] scaled by [intensity], with the global
+  /// [brightness] / [contrast] / [saturation] adjustments composed on
+  /// top. This mirrors what the old FFmpeg export did: eq-based presets
+  /// scale smoothly, while non-eq presets (mono, sepia) apply in full
+  /// when intensity >= 0.5 and are skipped below that; the global
+  /// adjustments are one brightness/contrast pass followed by a
+  /// saturation mix, like FFmpeg's `eq` filter.
+  ///
+  /// Returns the 4x4 matrix as 16 doubles (row-major) plus the RGBA
+  /// offsets as 4 doubles, both in 0..255 colour space (the alpha
+  /// offset is always 0). The engine applies
+  /// `out = matrix * in + offset` per pixel.
+  static ({List<double> matrix16, List<double> offset4}) combinedMatrix({
+    required FilterPreset preset,
+    required double intensity,
+    required double brightness,
+    required double contrast,
+    required double saturation,
+  }) {
+    // Split the preset's 4x5 preview matrix into a 4x4 + offset.
+    final p4 = List<double>.filled(16, 0);
+    final pOff = List<double>.filled(4, 0);
+    for (var r = 0; r < 4; r++) {
+      for (var c = 0; c < 4; c++) {
+        p4[r * 4 + c] = preset.previewMatrix[r * 5 + c];
+      }
+      pOff[r] = preset.previewMatrix[r * 5 + 4];
+    }
+
+    // Scale the preset by intensity.
+    const id4 = <double>[
+      1, 0, 0, 0, //
+      0, 1, 0, 0, //
+      0, 0, 1, 0, //
+      0, 0, 0, 1,
+    ];
+    final t = intensity.clamp(0.0, 1.0).toDouble();
+    if (preset.id == 'mono' || preset.id == 'sepia') {
+      if (t < 0.5) {
+        p4.setAll(0, id4);
+        pOff.fillRange(0, 4, 0);
+      }
+    } else {
+      for (var i = 0; i < 16; i++) {
+        p4[i] = id4[i] + (p4[i] - id4[i]) * t;
+      }
+      for (var r = 0; r < 4; r++) {
+        pOff[r] *= t;
+      }
+    }
+
+    // Global adjustments, as one 4x4 + offset in 0..255 space:
+    // brightness/contrast first (out = c*in + 127.5*(1-c) + b*255),
+    // then saturation mixed around luma
+    // (luma = 0.299R + 0.587G + 0.114B), like FFmpeg's eq filter.
+    final c = contrast;
+    final b = brightness.clamp(-1.0, 1.0).toDouble();
+    final s = saturation;
+    final bcOff = 127.5 * (1 - c) + b * 255;
+    final bc4 = <double>[
+      c, 0, 0, 0, //
+      0, c, 0, 0, //
+      0, 0, c, 0, //
+      0, 0, 0, 1,
+    ];
+    final bcOffVec = <double>[bcOff, bcOff, bcOff, 0];
+    // Saturation: out = luma + s*(in - luma), i.e. each row is
+    // [0.299 + 0.701s, 0.587(1-s), 0.114(1-s)] (and permutations);
+    // alpha passes through.
+    final sat4 = <double>[
+      0.299 + 0.701 * s, 0.587 * (1 - s), 0.114 * (1 - s), 0, //
+      0.299 * (1 - s), 0.587 + 0.413 * s, 0.114 * (1 - s), 0, //
+      0.299 * (1 - s), 0.587 * (1 - s), 0.114 + 0.886 * s, 0, //
+      0, 0, 0, 1,
+    ];
+    // adjustments = saturation * brightness/contrast.
+    final adj4 = _mul44(sat4, bc4);
+    final adjOff = _mul44x4(sat4, bcOffVec);
+    // final = adjustments * preset.
+    final matrix16 = _mul44(adj4, p4);
+    final presetOff = _mul44x4(adj4, pOff);
+    final offset4 = <double>[
+      presetOff[0] + adjOff[0],
+      presetOff[1] + adjOff[1],
+      presetOff[2] + adjOff[2],
+      presetOff[3] + adjOff[3],
+    ];
+    return (matrix16: matrix16, offset4: offset4);
+  }
+
+  static List<double> _mul44(List<double> a, List<double> b) {
+    final out = List<double>.filled(16, 0);
+    for (var r = 0; r < 4; r++) {
+      for (var c = 0; c < 4; c++) {
+        var sum = 0.0;
+        for (var k = 0; k < 4; k++) {
+          sum += a[r * 4 + k] * b[k * 4 + c];
+        }
+        out[r * 4 + c] = sum;
+      }
+    }
+    return out;
+  }
+
+  static List<double> _mul44x4(List<double> m, List<double> v) {
+    final out = List<double>.filled(4, 0);
+    for (var r = 0; r < 4; r++) {
+      var sum = 0.0;
+      for (var k = 0; k < 4; k++) {
+        sum += m[r * 4 + k] * v[k];
+      }
+      out[r] = sum;
+    }
+    return out;
+  }
 }
 
-/// How clips join together on export. The FFmpeg `xfade` transition used
-/// for each value is: none — plain concat; fade — `fade`; wipeLeft —
-/// `wipeleft`; slideLeft — `slideleft`; dissolve — `dissolve`;
-/// circleOpen — `circleopen`.
+/// How clips join together on export. The hardware engine crossfades
+/// clips with the named transition: none — plain concat; fade — `fade`;
+/// wipeLeft — `wipeleft`; slideLeft — `slideleft`; dissolve —
+/// `dissolve`; circleOpen — `circleopen`.
 enum TransitionType { none, fade, wipeLeft, slideLeft, dissolve, circleOpen }
 
 /// A whole editing project. Saved as JSON in the app documents directory
@@ -656,8 +765,9 @@ class ProjectData {
   bool flipV;
 
   /// Strength of the per-clip filter presets, 0.0 - 1.0 (1.0 == full).
-  /// eq-based presets are scaled smoothly; non-eq presets (mono, sepia)
-  /// apply in full when intensity >= 0.5 and are skipped below that.
+  /// Matrix-based presets scale smoothly; non-eq presets (mono, sepia)
+  /// apply in full when intensity >= 0.5 and are skipped below that
+  /// (see [FilterPreset.combinedMatrix]).
   double filterIntensity;
 
   /// Global adjustments applied on top of the presets: brightness
@@ -692,8 +802,8 @@ class ProjectData {
   List<AudioTrack> audioTracks;
 
   /// Total timeline length after trims and speed changes. With a
-  /// transition other than [TransitionType.none] the xfade overlaps
-  /// shorten the output; use [VideoExporter] for the exact export length.
+  /// transition other than [TransitionType.none] the crossfade overlaps
+  /// shorten the output; use [HardwareExporter] for the exact export length.
   double get totalMs =>
       clips.fold(0.0, (sum, c) => sum + c.outputMs);
 

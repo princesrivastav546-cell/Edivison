@@ -6,9 +6,9 @@ import 'package:path_provider/path_provider.dart';
 
 /// Renders an emoji sticker to a transparent PNG file.
 ///
-/// FFmpeg's drawtext cannot draw colour emoji, so stickers are rendered with
-/// Flutter's own text engine (which can draw emoji) into a PNG, then
-/// composited onto the video with FFmpeg's overlay filter at export time.
+/// The hardware text renderer cannot draw colour emoji, so stickers are
+/// rendered with Flutter's own text engine (which can draw emoji) into a
+/// PNG, then composited onto the video by the hardware engine at export time.
 class StickerRenderer {
   StickerRenderer._();
 
