@@ -12,6 +12,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/edivison-source.zip "https://muse.ai/files/1370685476137587/4700639766884148/yoibbwcyvs5heyf1c5jnn27v/edivison-source.zip"
           unzip -o /tmp/edivison-source.zip
+          rm -f .github/workflows/build-apk.yml
       - name: Commit code
         run: |
           git config user.name "princesrivastav546-cell"
@@ -19,4 +20,4 @@ jobs:
           git add -A
           git commit -m "Edivison v1.0.0"
           git push origin main
-          rm -f .github/workflows/build-apk.yml
+          
