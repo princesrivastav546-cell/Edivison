@@ -1,0 +1,2 @@
+Connector write test - 2026-12-04 13:12 IST.
+If you can read this, the GitHub connector push works on Edivison after the App was set to All repositories.
