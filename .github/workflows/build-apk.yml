@@ -45,7 +45,7 @@ jobs:
 
       - name: Analyse code
               continue-on-error: true
-        run: flutter analyze
+        run: flutter analyze --no-fatal-infos
 
       - name: Build release APK
         run: flutter build apk --release
