@@ -56,10 +56,19 @@ class VideoExporter {
 
   /// Runs the export. [onProgress] gets 0.0 - 1.0. Returns the exported
   /// file. Throws [ExportException] on failure.
+  ///
+  /// [preset] is the x264 preset ('veryfast' default, 'ultrafast' for the
+  /// fast retry); [scaleFlags] is the scaler used in the canvas scale
+  /// ('lanczos' default, 'bilinear' for the fast retry). [heightOverride]
+  /// exports at a different height without changing the saved project
+  /// (used by the 720p fast retry).
   static Future<File> export(
     ProjectData project, {
     required void Function(double progress) onProgress,
     void Function(String warning)? onWarning,
+    String preset = 'veryfast',
+    String scaleFlags = 'lanczos',
+    int? heightOverride,
   }) async {
     if (_exporting) {
       throw ExportException('Export already in progress');
@@ -75,10 +84,52 @@ class VideoExporter {
     }
     _exporting = true;
     try {
-      return await _export(project,
-          onProgress: onProgress, onWarning: onWarning);
+      return await _export(
+        project,
+        onProgress: onProgress,
+        onWarning: onWarning,
+        preset: preset,
+        scaleFlags: scaleFlags,
+        heightOverride: heightOverride,
+      );
     } finally {
       _exporting = false;
+    }
+  }
+
+  /// Tiny FFmpeg health check: encodes ~1 s of generated test video to
+  /// a temp MP4. Run before the real export so a device where FFmpegKit
+  /// cannot start at all fails fast with a plain-language message
+  /// instead of running the big job into a wall. Throws
+  /// [ExportException] when the check fails. Kept deliberately cheap
+  /// (320x240, ultrafast, 2 threads) so it finishes in well under 2 s.
+  static Future<void> preflight() async {
+    final tempDir = await getTemporaryDirectory();
+    final outPath = p.join(tempDir.path, 'edivison_preflight.mp4');
+    final session = await FFmpegKit.execute(
+      '-y -f lavfi -i testsrc=duration=1:size=320x240:rate=30 '
+      '-c:v libx264 -preset ultrafast -pix_fmt yuv420p -threads 2 '
+      '${_q(outPath)}',
+    );
+    final rc = await session.getReturnCode();
+    final outFile = File(outPath);
+    final ok = ReturnCode.isSuccess(rc) &&
+        await outFile.exists() &&
+        await outFile.length() > 0;
+    try {
+      if (await outFile.exists()) await outFile.delete();
+    } catch (_) {}
+    if (!ok) {
+      final allLogs = await session.getAllLogs();
+      final tail = allLogs.map((l) => l.getMessage()).toList();
+      final kept = tail.length > 100
+          ? tail.sublist(tail.length - 100)
+          : tail;
+      throw ExportException(
+        'Video processing could not start on this phone, so the export '
+        'cannot run. Try closing the app completely and exporting again.',
+        kept.join('\n'),
+      );
     }
   }
 
@@ -86,13 +137,48 @@ class VideoExporter {
     ProjectData project, {
     required void Function(double progress) onProgress,
     void Function(String warning)? onWarning,
+    String preset = 'veryfast',
+    String scaleFlags = 'lanczos',
+    int? heightOverride,
   }) async {
     final warnings = <String>[];
+
+    // Effective export size. Canvas 'source' sizes the canvas from the
+    // FIRST clip's real aspect (probed via FFprobe), so a 9:16 reel
+    // exports as 9:16 (e.g. 1080x1920) instead of letterboxed 16:9.
+    // Falls back to the model's 16:9 default when the probe fails.
+    final exportHeight = heightOverride ?? project.exportHeight;
+    var exportWidth = project.exportWidth;
+    if (project.canvas == 'source' && project.clips.isNotEmpty) {
+      final size =
+          await FfmpegService.getVideoSize(project.clips.first.path);
+      if (size != null) {
+        final w =
+            (exportHeight * size.width / size.height / 2).round() * 2;
+        if (w >= 2) exportWidth = w;
+      }
+    }
 
     // Probe which clips actually have an audio stream.
     final hasAudio = <bool>[];
     for (final clip in project.clips) {
       hasAudio.add(await FfmpegService.hasAudio(clip.path));
+    }
+
+    // Overlay files must exist, and video overlays need their audio
+    // probed up front like the clips (missing overlay media is a hard
+    // error, never a silently dropped overlay).
+    if (project.overlays.any((o) => !File(o.path).existsSync())) {
+      throw ExportException(
+        'An overlay image or video is missing from this device. '
+        'Remove the overlay and try again.',
+      );
+    }
+    final overlayHasAudio = <bool>[];
+    for (final overlay in project.overlays) {
+      overlayHasAudio.add(
+        overlay.isVideo && await FfmpegService.hasAudio(overlay.path),
+      );
     }
 
     // Bundled fonts for drawtext (P0-13/P0-14): load the font for every
@@ -125,7 +211,7 @@ class VideoExporter {
     for (final sticker in project.stickers) {
       final sizePx = math.max(
         24.0,
-        sticker.size * project.exportHeight / 1080.0,
+        sticker.size * exportHeight / 1080.0,
       );
       final rendered =
           await StickerRenderer.renderEmoji(sticker.emoji, sizePx);
@@ -141,8 +227,13 @@ class VideoExporter {
     final spec = _buildCommand(
       project: project,
       hasAudio: hasAudio,
+      overlayHasAudio: overlayHasAudio,
       fontFiles: fontFiles,
       stickerPaths: stickerPaths,
+      exportWidth: exportWidth,
+      exportHeight: exportHeight,
+      preset: preset,
+      scaleFlags: scaleFlags,
     );
 
     final tempDir = await getTemporaryDirectory();
@@ -158,7 +249,7 @@ class VideoExporter {
       (session) async {},
       (log) {
         logs.add(log.getMessage());
-        if (logs.length > 40) logs.removeAt(0);
+        if (logs.length > 100) logs.removeAt(0);
       },
       (stats) {
         final time = stats.getTime();
@@ -174,7 +265,7 @@ class VideoExporter {
     if (!ReturnCode.isSuccess(rc)) {
       throw ExportException(
         'Export failed (code ${rc?.getValue()}). Please try again.',
-        logs.join('\n'),
+        _failureDetails(command, logs),
       );
     }
 
@@ -184,9 +275,26 @@ class VideoExporter {
     if (!await outFile.exists() || await outFile.length() == 0) {
       throw ExportException(
         'Export failed (code ${rc?.getValue()}). Please try again.',
-        logs.join('\n'),
+        _failureDetails(command, logs),
       );
     }
+
+    // Output verification: the file must be about as long as the
+    // timeline. A wild mismatch (e.g. a 2 s file for a 30 s edit) means
+    // something went wrong mid-render — warn, don't fail, since the
+    // file itself is playable.
+    final actualMs = await FfmpegService.getDurationMs(outPath);
+    if (actualMs != null) {
+      final diff = (actualMs - spec.totalMs).abs();
+      if (diff > math.max(2000.0, spec.totalMs * 0.15)) {
+        warnings.add(
+          'The exported video is ${(actualMs / 1000).toStringAsFixed(1)}s '
+          'long but the timeline is ${(spec.totalMs / 1000).toStringAsFixed(1)}s '
+          '— please check the end of the video.',
+        );
+      }
+    }
+
     for (final w in warnings) {
       onWarning?.call(w);
     }
@@ -194,6 +302,11 @@ class VideoExporter {
     return outFile;
   }
 
+  /// Failure details shown in the export sheet: the full FFmpeg command
+  /// plus the last log lines, so the cause is diagnosable. Paths are the
+  /// user's own files.
+  static String _failureDetails(String command, List<String> logs) =>
+      'Command:\n$command\n\nLast ${logs.length} log lines:\n${logs.join('\n')}';
   static String _q(String path) => "'${path.replaceAll("'", "'\\''")}'";
 
   static String _sec(double ms) => (ms / 1000).toStringAsFixed(3);
@@ -454,15 +567,24 @@ class VideoExporter {
   // ------------------------------------------------------------------
 
   /// Builds the full FFmpeg command (without the output path) for [project].
+  ///
+  /// [exportWidth]/[exportHeight] are the effective canvas (already
+  /// resolved for canvas 'source' by [_export]); [preset] is the x264
+  /// preset; [scaleFlags] is the scaler for the canvas scale.
   static _ExportSpec _buildCommand({
     required ProjectData project,
     required List<bool> hasAudio,
+    required List<bool> overlayHasAudio,
     required Map<String, String> fontFiles,
     required List<String?> stickerPaths,
+    required int exportWidth,
+    required int exportHeight,
+    String preset = 'veryfast',
+    String scaleFlags = 'lanczos',
   }) {
     final clips = project.clips;
-    final width = project.exportWidth;
-    final height = project.exportHeight;
+    final width = exportWidth;
+    final height = exportHeight;
     final fps = project.exportFps > 0 ? project.exportFps : 30;
     final transition = project.transition;
     final useXfade = transition != TransitionType.none && clips.length > 1;
@@ -530,6 +652,30 @@ class VideoExporter {
         );
       }
     }
+    // Overlay inputs. Video overlays loop forever (-stream_loop -1)
+    // so a window longer than the source replays it; the branch below
+    // trims the looped stream to the window length. Image overlays
+    // are looped stills, like the sticker inputs. Invalid windows
+    // (end <= start, endMs 0 == to the end of the timeline) get no
+    // input so they cost nothing.
+    final overlayInputs = <int?>[];
+    for (final overlay in project.overlays) {
+      final endMs =
+          overlay.endMs > 0 ? overlay.endMs : sumOutputMs.round();
+      if (endMs <= overlay.startMs ||
+          !File(overlay.path).existsSync()) {
+        overlayInputs.add(null);
+        continue;
+      }
+      overlayInputs.add(nextInput++);
+      if (overlay.isVideo) {
+        inputs.write('-stream_loop -1 -i ${_q(overlay.path)} ');
+      } else {
+        inputs.write(
+          '-loop 1 -framerate $fps -t $totalSec -i ${_q(overlay.path)} ',
+        );
+      }
+    }
 
     // ---- per-clip chains --------------------------------------------------
     final filter = StringBuffer();
@@ -591,7 +737,7 @@ class VideoExporter {
       if (rotateFlip.isNotEmpty) postParts.add(rotateFlip);
       postParts.add(
         'scale=$width:$height:force_original_aspect_ratio=decrease'
-        ':flags=lanczos',
+        ':flags=$scaleFlags',
       );
       postParts.add('pad=$width:$height:(ow-iw)/2:(oh-ih)/2');
       postParts.add('setsar=1');
@@ -866,6 +1012,70 @@ class VideoExporter {
       );
       videoOut = next;
     }
+    // ---- overlays (video / image PIP) ---------------------------------
+    // Composited AFTER text and stickers, before the final format.
+    // Times use the same xfade-adjusted [adjustMs] as text/stickers.
+    // Centre-anchored like the preview: x='W*<x>-w/2'. Width is
+    // widthFrac x canvas width (even); height follows the overlay's
+    // own aspect (h=-2). Video overlays play from source 0 at the
+    // window start: the looped input is trimmed to the window length
+    // and shifted with setpts so its timestamps line up with the main
+    // timeline (verified against FFmpeg 8.1.2: a 2 s source in a 3 s
+    // window starting at t=2 plays red,green,red — i.e. it loops —
+    // and is absent outside the window). Image overlays follow the
+    // sticker pattern (trim to the window, setpts to 0).
+    // Audio: a video overlay's audio is trimmed to the same window,
+    // delayed to the window start and mixed in below (see the amix
+    // section); the looped input makes it loop with the picture.
+    final overlayAudioLabels = <String>[];
+    for (var i = 0; i < project.overlays.length; i++) {
+      final input = overlayInputs[i];
+      if (input == null) continue;
+      final overlay = project.overlays[i];
+      final startMs = adjustMs(math.max(0, overlay.startMs).toDouble());
+      final endMs = adjustMs(
+        (overlay.endMs > 0 ? overlay.endMs : sumOutputMs).toDouble(),
+      );
+      if (endMs <= startMs) continue;
+      final start = _sec(startMs);
+      final end = _sec(endMs);
+      final windowSec = _sec(endMs - startMs);
+      final targetW =
+          math.max(2, (width * overlay.widthFrac / 2).round() * 2);
+      if (overlay.isVideo) {
+        filter.write(
+          '[$input:v]scale=w=$targetW:h=-2,'
+          'trim=start=0:end=$windowSec,'
+          'setpts=PTS-STARTPTS+$start/TB,format=yuva420p[ov$i];',
+        );
+      } else {
+        filter.write(
+          '[$input:v]scale=w=$targetW:h=-2,'
+          'trim=start=$start:end=$end,setpts=PTS-STARTPTS,'
+          'format=rgba[ov$i];',
+        );
+      }
+      final next = 'vo$i';
+      filter.write(
+        "[$videoOut][ov$i]overlay="
+        "x='W*(${_num(overlay.x)})-w/2':y='H*(${_num(overlay.y)})-h/2'"
+        ":enable='between(t,$start,$end)'[$next];",
+      );
+      videoOut = next;
+      if (overlay.isVideo &&
+          i < overlayHasAudio.length &&
+          overlayHasAudio[i]) {
+        final delayMs = startMs.round();
+        filter.write(
+          '[$input:a]atrim=start=0:end=$windowSec,'
+          'asetpts=PTS-STARTPTS,'
+          'adelay=delays=$delayMs|$delayMs,'
+          'volume=${_num(overlay.volume)},'
+          'aresample=44100,aformat=channel_layouts=stereo[ox$i];',
+        );
+        overlayAudioLabels.add('ox$i');
+      }
+    }
     filter.write('[$videoOut]format=yuv420p[vout];');
 
     // ---- audio: music / voiceover / extra tracks mix --------------------
@@ -919,10 +1129,13 @@ class VideoExporter {
       filter.write(chain.toString());
       extraLabels.add('ax$j');
     }
+    // Overlay video audio (trimmed + delayed branches built above).
+    extraLabels.addAll(overlayAudioLabels);
     final hasAnyRealAudio = hasAudio.any((h) => h) ||
         musicInput >= 0 ||
         voiceoverInput >= 0 ||
-        project.audioTracks.isNotEmpty;
+        project.audioTracks.isNotEmpty ||
+        overlayAudioLabels.isNotEmpty;
     if (!hasAnyRealAudio) {
       finalAudio = null;
     } else if (extraLabels.isNotEmpty) {
@@ -948,11 +1161,16 @@ class VideoExporter {
     if (project.exportBitrateKbps > 0) {
       final kbps = project.exportBitrateKbps;
       command.write(
-        '-c:v libx264 -preset veryfast -b:v ${kbps}k '
+        // -threads 4: the target phone is a low-end octa-core Unisoc
+        // (2 fast + 6 efficiency cores). Four encoder threads keep the
+        // render parallel enough for 1080p x264 while leaving cores for
+        // the UI, FFmpegKit callbacks and Android itself, and cap the
+        // frame-buffer memory the big filter graph holds per thread.
+        '-threads 4 -c:v libx264 -preset $preset -b:v ${kbps}k '
         '-maxrate ${kbps}k -bufsize ${kbps * 2}k ',
       );
     } else {
-      command.write('-c:v libx264 -preset veryfast -crf 23 ');
+      command.write('-threads 4 -c:v libx264 -preset $preset -crf 23 ');
     }
     // -r: output frame rate. -t: cap the output at the expected length
     // so no input (e.g. a looped sticker) can extend the export.

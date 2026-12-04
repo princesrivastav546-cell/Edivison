@@ -197,6 +197,76 @@ class VideoClip {
     return total + freezeMs;
   }
 
+  /// Source offset (ms inside the trimmed clip, 0 == [trimStartMs]) that
+  /// plays at [outMs] ms of output (post-speed, post-freeze) time.
+  /// Walks the speed segments exactly like [outputMs] does: gaps play at
+  /// [speed], and the first [freezeMs] of output is the frozen first
+  /// frame (source 0). Inverse of [outputMsAtSource].
+  double sourceMsAtOutput(double outMs) {
+    var o = outMs - freezeMs;
+    if (o <= 0) return 0;
+    if (speedSegments.isEmpty) {
+      return (o * speed).clamp(0.0, trimmedMs.toDouble());
+    }
+    final segs = List<SpeedSegment>.of(speedSegments)
+      ..sort((a, b) => a.startMs.compareTo(b.startMs));
+    var coveredUntil = 0;
+    var outAcc = 0.0;
+    for (final seg in segs) {
+      final s = seg.startMs.clamp(0, trimmedMs);
+      final e = seg.endMs.clamp(0, trimmedMs);
+      if (e <= s) continue;
+      if (s > coveredUntil) {
+        final gapOut = (s - coveredUntil) / speed;
+        if (o < outAcc + gapOut) {
+          return coveredUntil + (o - outAcc) * speed;
+        }
+        outAcc += gapOut;
+      }
+      final sp = seg.speed.clamp(0.25, 4.0).toDouble();
+      final segOut = (e - s) / sp;
+      if (o < outAcc + segOut) return s + (o - outAcc) * sp;
+      outAcc += segOut;
+      if (e > coveredUntil) coveredUntil = e;
+    }
+    if (coveredUntil < trimmedMs) {
+      return (coveredUntil + (o - outAcc) * speed)
+          .clamp(0.0, trimmedMs.toDouble());
+    }
+    return trimmedMs.toDouble();
+  }
+
+  /// Output (post-speed, post-freeze) ms at which source offset [srcMs]
+  /// (ms inside the trimmed clip) plays. Inverse of [sourceMsAtOutput].
+  double outputMsAtSource(int srcMs) {
+    final s = srcMs.clamp(0, trimmedMs);
+    if (speedSegments.isEmpty) return freezeMs + s / speed;
+    final segs = List<SpeedSegment>.of(speedSegments)
+      ..sort((a, b) => a.startMs.compareTo(b.startMs));
+    var coveredUntil = 0;
+    var outAcc = 0.0;
+    for (final seg in segs) {
+      final ss = seg.startMs.clamp(0, trimmedMs);
+      final ee = seg.endMs.clamp(0, trimmedMs);
+      if (ee <= ss) continue;
+      if (ss > coveredUntil) {
+        final gap = ss - coveredUntil;
+        if (s <= ss) {
+          return freezeMs + outAcc + (s - coveredUntil) / speed;
+        }
+        outAcc += gap / speed;
+      }
+      final sp = seg.speed.clamp(0.25, 4.0).toDouble();
+      if (s <= ee) return freezeMs + outAcc + (s - ss) / sp;
+      outAcc += (ee - ss) / sp;
+      if (ee > coveredUntil) coveredUntil = ee;
+    }
+    if (coveredUntil < trimmedMs) {
+      return freezeMs + outAcc + (s - coveredUntil) / speed;
+    }
+    return freezeMs + outAcc;
+  }
+
   Map<String, dynamic> toJson() => {
         'path': path,
         'durationMs': durationMs,
@@ -349,6 +419,60 @@ class StickerItem {
       );
 }
 
+/// A second video or image placed over the main video (CapCut-style
+/// overlay / PIP). [x] / [y] are the CENTRE of the overlay as fractions
+/// of the frame — the same anchor text/stickers and the export use
+/// (`x='W*<x>-w/2'`). [widthFrac] is the overlay width as a fraction of
+/// the canvas width; the overlay keeps its own aspect ratio.
+/// [startMs] / [endMs] are on the global timeline. [volume] only
+/// applies to video overlays with an audio stream.
+class OverlayItem {
+  OverlayItem({
+    required this.kind,
+    required this.path,
+    this.x = 0.5,
+    this.y = 0.5,
+    this.widthFrac = 0.4,
+    this.startMs = 0,
+    this.endMs = 0,
+    this.volume = 0.8,
+  });
+
+  /// 'video' | 'image'.
+  final String kind;
+  final String path;
+  double x;
+  double y;
+  double widthFrac;
+  int startMs;
+  int endMs;
+  double volume;
+
+  bool get isVideo => kind == 'video';
+
+  Map<String, dynamic> toJson() => {
+        'kind': kind,
+        'path': path,
+        'x': x,
+        'y': y,
+        'widthFrac': widthFrac,
+        'startMs': startMs,
+        'endMs': endMs,
+        'volume': volume,
+      };
+
+  factory OverlayItem.fromJson(Map<String, dynamic> json) => OverlayItem(
+        kind: json['kind'] as String? ?? 'image',
+        path: json['path'] as String? ?? '',
+        x: (json['x'] as num?)?.toDouble() ?? 0.5,
+        y: (json['y'] as num?)?.toDouble() ?? 0.5,
+        widthFrac: (json['widthFrac'] as num?)?.toDouble() ?? 0.4,
+        startMs: json['startMs'] as int? ?? 0,
+        endMs: json['endMs'] as int? ?? 0,
+        volume: (json['volume'] as num?)?.toDouble() ?? 0.8,
+      );
+}
+
 /// A colour filter preset. [ffmpegFilter] is the FFmpeg video filter applied
 /// at export. [previewMatrix] approximates the same look in the app preview
 /// with a ColorFiltered widget (the real filter is only applied on export).
@@ -481,6 +605,7 @@ class ProjectData {
     this.clips = const <VideoClip>[],
     this.texts = const <TextOverlay>[],
     this.stickers = const <StickerItem>[],
+    this.overlays = const <OverlayItem>[],
     this.musicPath,
     this.musicName,
     this.musicVolume = 0.7,
@@ -512,6 +637,7 @@ class ProjectData {
   List<VideoClip> clips;
   List<TextOverlay> texts;
   List<StickerItem> stickers;
+  List<OverlayItem> overlays;
   String? musicPath;
   String? musicName;
   double musicVolume;
@@ -609,6 +735,7 @@ class ProjectData {
         'clips': clips.map((c) => c.toJson()).toList(),
         'texts': texts.map((t) => t.toJson()).toList(),
         'stickers': stickers.map((s) => s.toJson()).toList(),
+        'overlays': overlays.map((o) => o.toJson()).toList(),
         'musicPath': musicPath,
         'musicName': musicName,
         'musicVolume': musicVolume,
@@ -647,6 +774,9 @@ class ProjectData {
             .toList(),
         stickers: (json['stickers'] as List<dynamic>? ?? [])
             .map((e) => StickerItem.fromJson(e as Map<String, dynamic>))
+            .toList(),
+        overlays: (json['overlays'] as List<dynamic>? ?? [])
+            .map((e) => OverlayItem.fromJson(e as Map<String, dynamic>))
             .toList(),
         musicPath: json['musicPath'] as String?,
         musicName: json['musicName'] as String?,

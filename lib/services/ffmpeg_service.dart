@@ -64,6 +64,29 @@ class FfmpegService {
     return (double.parse(duration) * 1000).round();
   }
 
+  /// Width/height of the first video stream, via FFprobe.
+  /// Returns null when the file cannot be probed or has no video stream.
+  /// Used by the exporter so canvas 'source' can size the export from
+  /// the real first clip instead of falling back to 16:9.
+  static Future<({int width, int height})?> getVideoSize(
+    String mediaPath,
+  ) async {
+    final session = await FFprobeKit.getMediaInformation(mediaPath);
+    final info = session.getMediaInformation();
+    final streams = info?.getStreams();
+    if (streams == null) return null;
+    for (final stream in streams) {
+      if (stream.getType() == 'video') {
+        final w = stream.getWidth();
+        final h = stream.getHeight();
+        if (w != null && h != null && w > 0 && h > 0) {
+          return (width: w, height: h);
+        }
+      }
+    }
+    return null;
+  }
+
   /// Returns true when [path] has an audio stream.
   static Future<bool> hasAudio(String videoPath) async {
     final session = await FFprobeKit.getMediaInformation(videoPath);

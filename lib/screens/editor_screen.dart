@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
 
@@ -10,6 +11,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:record/record.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
@@ -34,6 +36,7 @@ enum EditorTool {
   music,
   speed,
   sticker,
+  overlay,
   fx,
   canvas,
 }
@@ -98,11 +101,25 @@ class _EditorScreenState extends State<EditorScreen> {
   Map<int, List<String>> _filmstrips = <int, List<String>>{};
   int? _selectedText;
   int? _selectedSticker;
+  int? _selectedOverlay;
+  // First-frame thumbnails for video overlays in the preview, keyed by
+  // overlay path (video overlays are shown as a still in the preview;
+  // the export still composites the full moving video).
+  final Map<String, String?> _overlayThumbs = <String, String?>{};
+  final Set<String> _overlayThumbPending = <String>{};
   int? _activeKfText;
   int? _activeKfSticker;
   bool _exporting = false;
   bool _advancingClip = false;
   bool _clipLoadFailed = false;
+
+  // Reverse preview: video_player cannot play backwards, so a reversed
+  // clip is previewed by stepping the position backwards on a timer
+  // while the controller stays paused (see _startReversePreview).
+  Timer? _reverseTimer;
+  bool _reversePreviewActive = false;
+  bool _reverseSeekInFlight = false;
+  int _reversePosMs = 0;
   final TextEditingController _newTextController = TextEditingController();
   final UndoStack _undoStack = UndoStack();
 
@@ -128,6 +145,7 @@ class _EditorScreenState extends State<EditorScreen> {
 
   @override
   void dispose() {
+    _stopReversePreview();
     _controller?.removeListener(_onControllerUpdate);
     _controller?.dispose();
     _musicPlayer.dispose();
@@ -152,6 +170,7 @@ class _EditorScreenState extends State<EditorScreen> {
         : _selectedClip.clamp(0, project.clips.length - 1);
     _selectedText = null;
     _selectedSticker = null;
+    _selectedOverlay = null;
     _activeKfText = null;
     _activeKfSticker = null;
     _playheadMs = 0;
@@ -196,11 +215,14 @@ class _EditorScreenState extends State<EditorScreen> {
 
   /// Effective preview speed for the selected clip at the current playhead:
   /// the speed segment covering the playhead wins, else the clip speed.
+  /// The playhead's output position is mapped back to a source offset
+  /// through the segments (not `localOut * clip.speed`, which is only
+  /// correct for uniform speed).
   double _effectiveSpeed() {
     final clip = project.clips[_selectedClip];
     if (clip.speedSegments.isEmpty) return clip.speed;
     final localOut = _playheadMs - _clipStartMs(_selectedClip);
-    final srcMs = (localOut * clip.speed).round();
+    final srcMs = clip.sourceMsAtOutput(localOut).round();
     for (final seg in clip.speedSegments) {
       if (srcMs >= seg.startMs && srcMs < seg.endMs) return seg.speed;
     }
@@ -210,6 +232,7 @@ class _EditorScreenState extends State<EditorScreen> {
   Future<void> _loadClip(int index,
       {int startMs = 0, bool autoplay = false}) async {
     if (index < 0 || index >= project.clips.length) return;
+    _stopReversePreview();
     final clip = project.clips[index];
     final controller = VideoPlayerController.file(File(clip.path));
     // P0-12: only assign the controller after initialize() succeeds, so a
@@ -260,8 +283,12 @@ class _EditorScreenState extends State<EditorScreen> {
     final seekMs = startMs.clamp(clip.trimStartMs, clip.trimEndMs);
     await controller.seekTo(Duration(milliseconds: seekMs));
     if (autoplay || _isPlaying) {
-      await controller.play();
-      _isPlaying = true;
+      if (clip.reverse) {
+        await _startReversePreview();
+      } else {
+        await controller.play();
+        _isPlaying = true;
+      }
     }
   }
 
@@ -271,7 +298,11 @@ class _EditorScreenState extends State<EditorScreen> {
     final clip = project.clips[_selectedClip];
     final posMs = controller.value.position.inMilliseconds;
     // Reached the end of the trimmed clip: move to the next clip.
-    if (posMs >= clip.trimEndMs - 120 && !_advancingClip) {
+    // Skipped while the reverse preview is driving the position
+    // backwards (it starts at trimEndMs, which would trip this check).
+    if (posMs >= clip.trimEndMs - 120 &&
+        !_advancingClip &&
+        !_reversePreviewActive) {
       _advancingClip = true;
       if (_selectedClip + 1 < project.clips.length) {
         final next = _selectedClip + 1;
@@ -294,10 +325,10 @@ class _EditorScreenState extends State<EditorScreen> {
       return;
     }
     final global = _clipStartMs(_selectedClip) +
-        (posMs - clip.trimStartMs) / clip.speed;
+        clip.outputMsAtSource(posMs - clip.trimStartMs);
     // Speed segments: keep the preview speed in step with the segment
     // under the playhead.
-    if (clip.speedSegments.isNotEmpty) {
+    if (clip.speedSegments.isNotEmpty && !_reversePreviewActive) {
       final want = _effectiveSpeed();
       if ((controller.value.playbackSpeed - want).abs() > 0.01) {
         controller.setPlaybackSpeed(want);
@@ -311,6 +342,11 @@ class _EditorScreenState extends State<EditorScreen> {
   Future<void> _seekToGlobal(double ms) async {
     final controller = _controller;
     if (project.clips.isEmpty) return;
+    if (_reversePreviewActive) {
+      // Scrubbing stops backwards playback; the user takes over.
+      _stopReversePreview();
+      _isPlaying = false;
+    }
     final target = ms.clamp(0.0, project.totalMs);
     var remaining = target;
     var index = 0;
@@ -322,7 +358,7 @@ class _EditorScreenState extends State<EditorScreen> {
       remaining -= project.clips[i].outputMs;
     }
     final clip = project.clips[index];
-    final localMs = (clip.trimStartMs + remaining * clip.speed)
+    final localMs = (clip.trimStartMs + clip.sourceMsAtOutput(remaining))
         .round()
         .clamp(clip.trimStartMs, clip.trimEndMs);
     if (index != _selectedClip || controller == null) {
@@ -338,6 +374,7 @@ class _EditorScreenState extends State<EditorScreen> {
     final controller = _controller;
     if (controller == null || project.clips.isEmpty) return;
     if (_isPlaying) {
+      _stopReversePreview();
       await controller.pause();
       await _pauseAllAudio();
       setState(() => _isPlaying = false);
@@ -345,10 +382,74 @@ class _EditorScreenState extends State<EditorScreen> {
       if (_playheadMs >= project.totalMs - 100) {
         await _seekToGlobal(0);
       }
+      if (project.clips[_selectedClip].reverse) {
+        await _startReversePreview();
+        return;
+      }
       await _controller?.play();
       if (mounted) setState(() => _isPlaying = true);
       await _syncAudio(playing: true);
     }
+  }
+
+  /// Preview a reversed clip backwards. video_player has no negative
+  /// playback speed, so the controller stays paused and a timer steps
+  /// the position backwards (~180 ms every 120 ms, i.e. ~1.5x reverse,
+  /// which keeps stepping visibly ahead of seek latency). Each seek
+  /// fires [_onControllerUpdate], which moves the playhead — the normal
+  /// advance logic is paused while this is active (see the
+  /// `_reversePreviewActive` guards there). Clip audio stays paused:
+  /// it would play forwards and fight the backwards picture.
+  Future<void> _startReversePreview() async {
+    final controller = _controller;
+    if (controller == null || project.clips.isEmpty) return;
+    final clip = project.clips[_selectedClip];
+    if (!clip.reverse) return;
+    _stopReversePreview();
+    await controller.pause();
+    await _pauseAllAudio();
+    _reversePosMs = controller.value.position.inMilliseconds
+        .clamp(clip.trimStartMs, clip.trimEndMs);
+    if (_reversePosMs <= clip.trimStartMs + 200) {
+      // Nothing left to play backwards — start from the clip end, which
+      // is where the reversed clip begins.
+      _reversePosMs = clip.trimEndMs;
+      await controller.seekTo(Duration(milliseconds: _reversePosMs));
+    }
+    _reversePreviewActive = true;
+    if (mounted) setState(() => _isPlaying = true);
+    _reverseTimer =
+        Timer.periodic(const Duration(milliseconds: 120), (_) async {
+      if (!_reversePreviewActive || _reverseSeekInFlight) return;
+      final c = _controller;
+      if (c == null ||
+          !mounted ||
+          project.clips.isEmpty ||
+          _selectedClip >= project.clips.length) {
+        _stopReversePreview();
+        return;
+      }
+      final cl = project.clips[_selectedClip];
+      _reversePosMs -= 180;
+      _reverseSeekInFlight = true;
+      if (_reversePosMs <= cl.trimStartMs) {
+        _reversePosMs = cl.trimStartMs;
+        await c.seekTo(Duration(milliseconds: _reversePosMs));
+        _reverseSeekInFlight = false;
+        _stopReversePreview();
+        if (mounted) setState(() => _isPlaying = false);
+        return;
+      }
+      await c.seekTo(Duration(milliseconds: _reversePosMs));
+      _reverseSeekInFlight = false;
+    });
+  }
+
+  void _stopReversePreview() {
+    _reverseTimer?.cancel();
+    _reverseTimer = null;
+    _reversePreviewActive = false;
+    _reverseSeekInFlight = false;
   }
 
   Future<void> _save() => ProjectStore.save(project);
@@ -533,11 +634,72 @@ class _EditorScreenState extends State<EditorScreen> {
     _snack('Clip added.');
   }
 
+  /// Add a video or image overlay (PIP) at the playhead. The media is
+  /// copied into app storage like a clip, so the project survives
+  /// gallery/cache cleanup. Default window: 3 s from the playhead (or
+  /// to the end of the timeline when less is left).
+  Future<void> _addOverlay(String kind) async {
+    final picker = ImagePicker();
+    final XFile? picked = kind == 'video'
+        ? await picker.pickVideo(source: ImageSource.gallery)
+        : await picker.pickImage(source: ImageSource.gallery);
+    if (picked == null) return;
+    var mediaPath = picked.path;
+    try {
+      mediaPath = await ProjectStore.copyMediaToAppStorage(picked.path);
+    } catch (_) {
+      // Fall back to the picked path if the copy fails.
+    }
+    if (kind == 'video') {
+      final duration = await FfmpegService.getDurationMs(mediaPath) ?? 0;
+      if (duration <= 0) {
+        _snack('Could not read that video.');
+        return;
+      }
+    } else if (!File(mediaPath).existsSync()) {
+      _snack('Could not read that image.');
+      return;
+    }
+    _pushUndo();
+    final start = _playheadMs.round();
+    final total = project.totalMs.round();
+    final end = total > start
+        ? math.min(start + 3000, total)
+        : start + 3000;
+    final item = OverlayItem(
+      kind: kind,
+      path: mediaPath,
+      startMs: start,
+      endMs: end,
+    );
+    setState(() {
+      project.overlays.add(item);
+      _selectedOverlay = project.overlays.length - 1;
+    });
+    await _save();
+    if (kind == 'video') _ensureOverlayThumb(item);
+    _snack(kind == 'video' ? 'Video overlay added.' : 'Image overlay added.');
+  }
+
+  /// Live overlay update from a timeline lane drag (move or edge
+  /// resize). Undo is pushed once by onOverlayStart at drag start;
+  /// the drag-end callback saves.
+  Future<void> _onOverlayChange(int index, int startMs, int endMs) async {
+    if (index < 0 || index >= project.overlays.length) return;
+    final overlay = project.overlays[index];
+    if (endMs - startMs < 300) return;
+    setState(() {
+      overlay.startMs = startMs;
+      overlay.endMs = endMs;
+    });
+  }
+
   Future<void> _splitAtPlayhead() async {
     if (project.clips.isEmpty) return;
     final clip = project.clips[_selectedClip];
     final localOut = _playheadMs - _clipStartMs(_selectedClip);
-    final sourceMs = (clip.trimStartMs + localOut * clip.speed).round();
+    final sourceMs =
+        (clip.trimStartMs + clip.sourceMsAtOutput(localOut)).round();
     if (sourceMs <= clip.trimStartMs + 300 ||
         sourceMs >= clip.trimEndMs - 300) {
       _snack('Move the playhead inside the clip to split it.');
@@ -596,14 +758,36 @@ class _EditorScreenState extends State<EditorScreen> {
     }
   }
 
-  void _onTrimClip(int index, int trimStartMs, int trimEndMs) {
+  /// Live trim update from a timeline handle drag. The handle reports the
+  /// new in/out points computed from the trim captured at drag start
+  /// (see timeline_widget.dart), so applying them here is a plain
+  /// assignment — no incremental delta math. Undo is pushed once by
+  /// onTrimStart at drag start; the drag-end callback saves and re-seeks
+  /// to the clip start.
+  Future<void> _onTrimClip(int index, int trimStartMs, int trimEndMs) async {
     if (index < 0 || index >= project.clips.length) return;
     final clip = project.clips[index];
     if (trimEndMs - trimStartMs < 300) return;
+    final startMoved = trimStartMs != clip.trimStartMs;
     setState(() {
       clip.trimStartMs = trimStartMs;
       clip.trimEndMs = trimEndMs;
+      if (index == _selectedClip) {
+        // Keep the preview inside the new range while dragging: follow
+        // the start handle, and clamp the playhead if the end handle
+        // moved in past it.
+        final start = _clipStartMs(index);
+        final end = start + clip.outputMs;
+        if (startMoved || _playheadMs < start) {
+          _playheadMs = start;
+        } else if (_playheadMs > end) {
+          _playheadMs = end;
+        }
+      }
     });
+    if (index == _selectedClip && startMoved) {
+      await _controller?.seekTo(Duration(milliseconds: trimStartMs));
+    }
   }
 
   Future<void> _onReorderClip(int oldIndex, int newIndex) async {
@@ -717,6 +901,35 @@ class _EditorScreenState extends State<EditorScreen> {
 
   // ---- export (P0-4, P0-5, P0-14) -------------------------------------------
 
+  /// Progress line for the export sheet: percent + elapsed time + ETA
+  /// once rendering has started, and a "still rendering" reassurance
+  /// when no FFmpeg stats have arrived for >10 s so a slow render on a
+  /// low-end phone does not look frozen at 0%.
+  static String _progressLabel({
+    required double progress,
+    required DateTime? startedAt,
+    required DateTime? lastStatAt,
+  }) {
+    final pct = (progress * 100).round();
+    if (startedAt == null) return 'Exporting… $pct%';
+    final elapsed = DateTime.now().difference(startedAt).inSeconds;
+    final elapsedStr =
+        '${elapsed ~/ 60}:${(elapsed % 60).toString().padLeft(2, '0')}';
+    if (progress > 0.02) {
+      final etaSec =
+          (elapsed / progress * (1 - progress)).round().clamp(0, 5999);
+      final etaStr =
+          '${etaSec ~/ 60}:${(etaSec % 60).toString().padLeft(2, '0')}';
+      return 'Exporting… $pct%  •  $elapsedStr elapsed, ~$etaStr left';
+    }
+    if (lastStatAt != null &&
+        DateTime.now().difference(lastStatAt).inSeconds > 10) {
+      return 'Still rendering… $elapsedStr elapsed '
+          '(large video, please wait)';
+    }
+    return 'Exporting… $pct%  •  $elapsedStr elapsed';
+  }
+
   Future<void> _showExportSheet() async {
     if (project.clips.isEmpty) {
       _snack('Add a video clip first.');
@@ -725,14 +938,138 @@ class _EditorScreenState extends State<EditorScreen> {
     var resolution = project.exportHeight;
     var fps = project.exportFps;
     var bitrateKbps = project.exportBitrateKbps;
+    // 'quality' = x264 veryfast + lanczos (default); 'fast' = ultrafast.
+    var speed = 'quality';
     var progress = 0.0;
     var done = false;
     var failed = '';
     var failedDetails = '';
     var exportedPath = '';
+    var savedCopyPath = '';
     var galleryFailed = false;
     var cancelling = false;
+    var checking = false;
+    DateTime? exportStartedAt;
+    DateTime? lastStatAt;
+    Timer? progressTimer;
     StateSetter? dialogSetState;
+
+    /// One export run. [fastRetry] re-runs the same edits cheaper
+    /// (720p + ultrafast + bilinear) without changing the saved project.
+    Future<void> runExport({required bool fastRetry}) async {
+      if (!fastRetry) {
+        project.exportHeight = resolution;
+        project.exportFps = fps;
+        project.exportBitrateKbps = bitrateKbps;
+        await _save();
+      }
+      dialogSetState?.call(() {
+        progress = 0;
+        failed = '';
+        failedDetails = '';
+        galleryFailed = false;
+        exportedPath = '';
+        savedCopyPath = '';
+        done = false;
+        checking = !fastRetry;
+      });
+      if (mounted) setState(() => _exporting = true);
+
+      // Preflight: fail fast with a plain message if FFmpeg cannot
+      // start on this phone at all. Skipped on a fast retry — the
+      // first attempt already proved FFmpeg starts.
+      if (!fastRetry) {
+        try {
+          await VideoExporter.preflight();
+        } on ExportException catch (e) {
+          dialogSetState?.call(() {
+            checking = false;
+            failed = e.message;
+            failedDetails = e.details;
+          });
+          if (mounted) setState(() => _exporting = false);
+          return;
+        } catch (e) {
+          dialogSetState?.call(() {
+            checking = false;
+            failed = 'Export check failed: $e';
+          });
+          if (mounted) setState(() => _exporting = false);
+          return;
+        }
+        dialogSetState?.call(() => checking = false);
+      }
+
+      await ExportForeground.start(title: 'Exporting ${project.name}');
+      await WakelockPlus.enable();
+      exportStartedAt = DateTime.now();
+      lastStatAt = DateTime.now();
+      progressTimer?.cancel();
+      progressTimer = Timer.periodic(
+        const Duration(seconds: 1),
+        (_) => dialogSetState?.call(() {}),
+      );
+      try {
+        final file = await VideoExporter.export(
+          project,
+          preset: fastRetry
+              ? 'ultrafast'
+              : (speed == 'fast' ? 'ultrafast' : 'veryfast'),
+          scaleFlags: fastRetry ? 'bilinear' : 'lanczos',
+          heightOverride: fastRetry ? 720 : null,
+          onProgress: (p) {
+            progress = p;
+            lastStatAt = DateTime.now();
+            dialogSetState?.call(() {});
+            ExportForeground.updateProgress(p);
+          },
+          onWarning: (w) {
+            if (mounted) _snack(w);
+          },
+        );
+        exportedPath = file.path;
+        // Keep a copy in the app documents folder so the file survives
+        // temp-dir cleanup even if the Gallery save fails.
+        try {
+          final docs = await getApplicationDocumentsDirectory();
+          final dir = Directory(p.join(docs.path, 'Edivison exports'));
+          await dir.create(recursive: true);
+          final copyPath = p.join(
+            dir.path,
+            'edivison_export_${DateTime.now().millisecondsSinceEpoch}.mp4',
+          );
+          savedCopyPath = (await file.copy(copyPath)).path;
+        } catch (_) {
+          savedCopyPath = '';
+        }
+        // P0-4: only claim success when the Gallery save actually
+        // succeeds.
+        try {
+          await Gal.putVideo(file.path);
+          dialogSetState?.call(() {
+            done = true;
+          });
+        } catch (_) {
+          dialogSetState?.call(() {
+            galleryFailed = true;
+          });
+        }
+      } on ExportException catch (e) {
+        dialogSetState?.call(() {
+          failed = e.message;
+          failedDetails = e.details;
+        });
+      } catch (e) {
+        dialogSetState?.call(() {
+          failed = 'Export failed: $e';
+        });
+      } finally {
+        progressTimer?.cancel();
+        await ExportForeground.stop();
+        await WakelockPlus.disable();
+        if (mounted) setState(() => _exporting = false);
+      }
+    }
 
     await showModalBottomSheet<void>(
       context: context,
@@ -820,6 +1157,39 @@ class _EditorScreenState extends State<EditorScreen> {
                         ),
                     ],
                   ),
+                  const SizedBox(height: 12),
+                  const Text('Speed', style: TextStyle(fontSize: 13)),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: OptionChip(
+                          label: 'Quality',
+                          selected: speed == 'quality',
+                          onTap: () => setState(() => speed = 'quality'),
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.only(right: 10),
+                        child: OptionChip(
+                          label: 'Fast',
+                          selected: speed == 'fast',
+                          onTap: () => setState(() => speed = 'fast'),
+                        ),
+                      ),
+                      const Expanded(
+                        child: Text(
+                          'Fast renders quicker on this phone, '
+                          'with slightly lower quality.',
+                          style: TextStyle(
+                            color: EdivisonTheme.textMuted,
+                            fontSize: 12,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                   const SizedBox(height: 16),
                   if (busy) ...[
                     LinearProgressIndicator(
@@ -833,7 +1203,13 @@ class _EditorScreenState extends State<EditorScreen> {
                           ? 'Saved to Gallery ✓'
                           : cancelling
                               ? 'Cancelling…'
-                              : 'Exporting… ${(progress * 100).round()}%',
+                              : checking
+                                  ? 'Checking…'
+                                  : _progressLabel(
+                                      progress: progress,
+                                      startedAt: exportStartedAt,
+                                      lastStatAt: lastStatAt,
+                                    ),
                       style: const TextStyle(fontSize: 13),
                     ),
                   ],
@@ -871,6 +1247,40 @@ class _EditorScreenState extends State<EditorScreen> {
                       label: const Text('Retry Gallery save'),
                     ),
                   ],
+                  if (exportedPath.isNotEmpty) ...[
+                    if (savedCopyPath.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      const Text(
+                        'A copy is also saved on your phone at:',
+                        style: TextStyle(fontSize: 13),
+                      ),
+                      const SizedBox(height: 4),
+                      SelectableText(
+                        savedCopyPath,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: EdivisonTheme.textMuted,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        try {
+                          await SharePlus.instance.share(
+                            ShareParams(
+                              files: [XFile(exportedPath)],
+                              text: 'Video exported with Edivison',
+                            ),
+                          );
+                        } catch (e) {
+                          if (mounted) _snack('Share failed: $e');
+                        }
+                      },
+                      icon: const Icon(Icons.share, size: 18),
+                      label: const Text('Share video'),
+                    ),
+                  ],
                   if (failed.isNotEmpty) ...[
                     const SizedBox(height: 8),
                     Text(
@@ -906,6 +1316,16 @@ class _EditorScreenState extends State<EditorScreen> {
                           ),
                         ],
                       ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: busy
+                          ? null
+                          : () => runExport(fastRetry: true),
+                      icon: const Icon(Icons.bolt, size: 18),
+                      label: const Text(
+                        'Retry faster (720p + ultrafast)',
+                      ),
+                    ),
                   ],
                   const SizedBox(height: 16),
                   Row(
@@ -914,69 +1334,7 @@ class _EditorScreenState extends State<EditorScreen> {
                         child: ElevatedButton.icon(
                           onPressed: busy
                               ? null
-                              : () async {
-                                  project.exportHeight = resolution;
-                                  project.exportFps = fps;
-                                  project.exportBitrateKbps = bitrateKbps;
-                                  await _save();
-                                  setState(() {
-                                    progress = 0;
-                                    failed = '';
-                                    failedDetails = '';
-                                    galleryFailed = false;
-                                    exportedPath = '';
-                                    done = false;
-                                  });
-                                  if (mounted) {
-                                    setState(() => _exporting = true);
-                                  }
-                                  await ExportForeground.start(
-                                    title: 'Exporting ${project.name}',
-                                  );
-                                  await WakelockPlus.enable();
-                                  try {
-                                    final file =
-                                        await VideoExporter.export(
-                                      project,
-                                      onProgress: (p) {
-                                        progress = p;
-                                        dialogSetState?.call(() {});
-                                        ExportForeground.updateProgress(p);
-                                      },
-                                      onWarning: (w) {
-                                        if (mounted) _snack(w);
-                                      },
-                                    );
-                                    exportedPath = file.path;
-                                    // P0-4: only claim success when the
-                                    // Gallery save actually succeeds.
-                                    try {
-                                      await Gal.putVideo(file.path);
-                                      dialogSetState?.call(() {
-                                        done = true;
-                                      });
-                                    } catch (_) {
-                                      dialogSetState?.call(() {
-                                        galleryFailed = true;
-                                      });
-                                    }
-                                  } on ExportException catch (e) {
-                                    dialogSetState?.call(() {
-                                      failed = e.message;
-                                      failedDetails = e.details;
-                                    });
-                                  } catch (e) {
-                                    dialogSetState?.call(() {
-                                      failed = 'Export failed: $e';
-                                    });
-                                  } finally {
-                                    await ExportForeground.stop();
-                                    await WakelockPlus.disable();
-                                    if (mounted) {
-                                      setState(() => _exporting = false);
-                                    }
-                                  }
-                                },
+                              : () => runExport(fastRetry: false),
                           icon: const Icon(Icons.ios_share),
                           label: Text(busy ? 'Exporting…' : 'Export'),
                         ),
@@ -1005,6 +1363,9 @@ class _EditorScreenState extends State<EditorScreen> {
         );
       },
     );
+    // The 1 s progress timer only refreshes the sheet; stop it when the
+    // sheet closes (the export task's finally also cancels it).
+    progressTimer?.cancel();
     // NOTE: intentionally no `_exporting = false` here — closing the sheet
     // must not clear the in-flight guard (P0-5); only the export task's
     // finally block clears it.
@@ -1106,43 +1467,75 @@ class _EditorScreenState extends State<EditorScreen> {
       ),
       body: project.clips.isEmpty
           ? _emptyState()
-          : Column(
-              children: [
-                _previewArea(filter),
-                const SizedBox(height: 10),
-                _timelineHeader(),
-                TimelineWidget(
-                  project: project,
-                  selectedClip: _selectedClip,
-                  onSelectClip: (i) async {
-                    await _loadClip(i);
-                    if (mounted) {
-                      setState(() {
-                        _playheadMs = _clipStartMs(i);
-                      });
-                    }
-                  },
-                  onAddClip: _addClip,
-                  onSeek: _seekToGlobal,
-                  playheadMs: _playheadMs,
-                  waveformPaths: _waveformPaths,
-                  filmstrips: _filmstrips,
-                  onTrimClip: _onTrimClip,
-                  onTrimEnd: () async {
-                    await _save();
-                    await _seekToGlobal(
-                      _clipStartMs(_selectedClip),
-                    );
-                  },
-                  onReorderClip: _onReorderClip,
-                  zoom: _zoom,
-                ),
-                const SizedBox(height: 6),
-                if (_activeTool != EditorTool.none)
-                  Expanded(child: _toolPanel(clip)),
-                _toolbar(),
-                const SizedBox(height: 8),
-              ],
+          : LayoutBuilder(
+              builder: (context, constraints) {
+                // Fixed chrome below the preview that must always fit:
+                // gap 10 + timeline header 48 + TimelineWidget (192 dp
+                // without overlays, 246 dp with the overlay lane) +
+                // gap 6 + toolbar ~58 + bottom gap 8, plus a guaranteed
+                // 150 dp for the tool panel when one is open. The
+                // preview is capped at whatever height is left, so on a
+                // short screen with a tall (9:16) video the preview
+                // shrinks instead of crushing the tool panel / toolbar.
+                final timelineH =
+                    project.overlays.isEmpty ? 192.0 : 246.0;
+                final fixedChrome =
+                    10.0 + 48.0 + timelineH + 6.0 + 58.0 + 8.0;
+                const toolPanelMin = 150.0;
+                final reserve = fixedChrome +
+                    (_activeTool == EditorTool.none ? 0 : toolPanelMin);
+                final maxPreview =
+                    (constraints.maxHeight - reserve).clamp(140.0, 420.0);
+                return Column(
+                  children: [
+                    _previewArea(filter, maxPreview),
+                    const SizedBox(height: 10),
+                    _timelineHeader(),
+                    TimelineWidget(
+                      project: project,
+                      selectedClip: _selectedClip,
+                      onSelectClip: (i) async {
+                        await _loadClip(i);
+                        if (mounted) {
+                          setState(() {
+                            _playheadMs = _clipStartMs(i);
+                          });
+                        }
+                      },
+                      onAddClip: _addClip,
+                      onSeek: _seekToGlobal,
+                      playheadMs: _playheadMs,
+                      waveformPaths: _waveformPaths,
+                      filmstrips: _filmstrips,
+                      onTrimClip: _onTrimClip,
+                      onTrimStart: _pushUndo,
+                      onTrimEnd: () async {
+                        await _save();
+                        await _seekToGlobal(
+                          _clipStartMs(_selectedClip),
+                        );
+                      },
+                      onReorderClip: _onReorderClip,
+                      selectedOverlay: _selectedOverlay,
+                      onSelectOverlay: (i) => setState(() {
+                        _selectedOverlay = i;
+                        _selectedText = null;
+                        _selectedSticker = null;
+                        _activeTool = EditorTool.overlay;
+                      }),
+                      onOverlayChange: _onOverlayChange,
+                      onOverlayStart: _pushUndo,
+                      onOverlayEnd: () => _save(),
+                      zoom: _zoom,
+                    ),
+                    const SizedBox(height: 6),
+                    if (_activeTool != EditorTool.none)
+                      Expanded(child: _toolPanel(clip)),
+                    _toolbar(),
+                    const SizedBox(height: 8),
+                  ],
+                );
+              },
             ),
     );
   }
@@ -1178,7 +1571,7 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
-  Widget _previewArea(FilterPreset filter) {
+  Widget _previewArea(FilterPreset filter, double maxHeight) {
     final controller = _controller;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1187,8 +1580,8 @@ class _EditorScreenState extends State<EditorScreen> {
           final aspect = _previewAspect();
           var previewWidth = constraints.maxWidth;
           var previewHeight = previewWidth / aspect;
-          if (previewHeight > 420) {
-            previewHeight = 420;
+          if (previewHeight > maxHeight) {
+            previewHeight = maxHeight;
             previewWidth = previewHeight * aspect;
           }
           final scale = previewHeight / 1080.0;
@@ -1226,6 +1619,7 @@ class _EditorScreenState extends State<EditorScreen> {
                       if (_overlaysVisible) ...[
                         ..._textOverlays(previewWidth, previewHeight, scale),
                         ..._stickerOverlays(previewWidth, previewHeight, scale),
+                        ..._overlayOverlays(previewWidth, previewHeight),
                       ],
                       Positioned(
                         top: 10,
@@ -1604,6 +1998,7 @@ class _EditorScreenState extends State<EditorScreen> {
                   onTap: () => setState(() {
                     _selectedText = i;
                     _selectedSticker = null;
+                    _selectedOverlay = null;
                     _activeKfText = null;
                     _activeTool = EditorTool.text;
                   }),
@@ -1698,6 +2093,7 @@ class _EditorScreenState extends State<EditorScreen> {
                 onTap: () => setState(() {
                   _selectedSticker = i;
                   _selectedText = null;
+                  _selectedOverlay = null;
                   _activeKfSticker = null;
                   _activeTool = EditorTool.sticker;
                 }),
@@ -1747,6 +2143,114 @@ class _EditorScreenState extends State<EditorScreen> {
     return widgets;
   }
 
+  /// Video / image overlays (PIP) on the preview. Centre-anchored at
+  /// x/y with width = widthFrac x preview width, keeping the media's
+  /// own aspect — the same anchor the export uses.
+  ///
+  /// Video overlays are shown as their FIRST FRAME here, not as a
+  /// second live video player: keeping a second VideoPlayerController
+  /// in sync with the main controller across clip switches, seeks and
+  /// reverse previews proved too fragile for a reliable preview, and a
+  /// still is enough to place/size the overlay. The EXPORT still
+  /// composites the full moving video (with its audio).
+  List<Widget> _overlayOverlays(double width, double height) {
+    final widgets = <Widget>[];
+    for (var i = 0; i < project.overlays.length; i++) {
+      final item = project.overlays[i];
+      final visible = _playheadMs >= item.startMs &&
+          (item.endMs <= 0 || _playheadMs <= item.endMs);
+      if (!visible) continue;
+      final selected = _selectedOverlay == i;
+      final w = item.widthFrac * width;
+      Widget media;
+      if (item.isVideo) {
+        final thumb = _overlayThumbs[item.path];
+        if (thumb != null && File(thumb).existsSync()) {
+          media = Image.file(
+            File(thumb),
+            width: w,
+            fit: BoxFit.contain,
+            errorBuilder: (_, _, _) => _overlayPlaceholder(w),
+          );
+        } else {
+          _ensureOverlayThumb(item);
+          media = _overlayPlaceholder(w);
+        }
+      } else {
+        media = Image.file(
+          File(item.path),
+          width: w,
+          fit: BoxFit.contain,
+          errorBuilder: (_, _, _) => _overlayPlaceholder(w),
+        );
+      }
+      widgets.add(
+        Positioned(
+          left: item.x * width,
+          top: item.y * height,
+          child: FractionalTranslation(
+            translation: const Offset(-0.5, -0.5),
+            child: GestureDetector(
+              onTap: () => setState(() {
+                _selectedOverlay = i;
+                _selectedText = null;
+                _selectedSticker = null;
+                _activeTool = EditorTool.overlay;
+              }),
+              onPanStart: (_) => _pushUndo(),
+              onPanUpdate: (d) {
+                setState(() {
+                  item.x =
+                      (item.x + d.delta.dx / width).clamp(0.0, 1.0);
+                  item.y =
+                      (item.y + d.delta.dy / height).clamp(0.0, 1.0);
+                });
+              },
+              onPanEnd: (_) => _save(),
+              child: Container(
+                decoration: BoxDecoration(
+                  border: selected
+                      ? Border.all(
+                          color: EdivisonTheme.accent, width: 1.5)
+                      : null,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: media,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+    return widgets;
+  }
+
+  Widget _overlayPlaceholder(double width) => Container(
+        width: width,
+        height: width * 9 / 16,
+        color: Colors.black54,
+        alignment: Alignment.center,
+        child: const Icon(
+          Icons.video_collection_outlined,
+          color: Colors.white70,
+          size: 28,
+        ),
+      );
+
+  /// First-frame thumbnail for a video overlay, for the preview still.
+  Future<void> _ensureOverlayThumb(OverlayItem item) async {
+    if (_overlayThumbs.containsKey(item.path) ||
+        _overlayThumbPending.contains(item.path)) {
+      return;
+    }
+    _overlayThumbPending.add(item.path);
+    final thumb = await FfmpegService.makeThumbnail(item.path, 0);
+    _overlayThumbPending.remove(item.path);
+    if (thumb != null && mounted) {
+      setState(() => _overlayThumbs[item.path] = thumb);
+    }
+  }
+
   Widget _timelineHeader() {
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1789,6 +2293,7 @@ class _EditorScreenState extends State<EditorScreen> {
       (EditorTool.music, Icons.music_note, 'Music'),
       (EditorTool.speed, Icons.speed, 'Speed'),
       (EditorTool.sticker, Icons.emoji_emotions_outlined, 'Sticker'),
+      (EditorTool.overlay, Icons.layers_outlined, 'Overlay'),
       (EditorTool.fx, Icons.blur_on, 'FX'),
       (EditorTool.canvas, Icons.crop_original, 'Canvas'),
     ];
@@ -1956,12 +2461,34 @@ class _EditorScreenState extends State<EditorScreen> {
             ),
             SwitchListTile(
               title: const Text('Reverse', style: TextStyle(fontSize: 13)),
+              subtitle: const Text(
+                'Preview plays backwards; export reverses video + audio.',
+                style: TextStyle(fontSize: 12),
+              ),
               value: clip.reverse,
               contentPadding: EdgeInsets.zero,
               onChanged: (v) async {
                 _pushUndo();
                 setState(() => clip.reverse = v);
                 await _save();
+                if (v) {
+                  if (_isPlaying) {
+                    // Switch the running preview to backwards playback.
+                    await _startReversePreview();
+                  } else {
+                    // Park the preview on the clip end: that is the
+                    // first frame of the reversed clip.
+                    await _controller
+                        ?.seekTo(Duration(milliseconds: clip.trimEndMs));
+                    if (mounted) {
+                      setState(() => _playheadMs =
+                          _clipStartMs(_selectedClip) + clip.outputMs);
+                    }
+                  }
+                } else if (_reversePreviewActive) {
+                  _stopReversePreview();
+                  if (mounted) setState(() => _isPlaying = false);
+                }
               },
             ),
             Row(
@@ -2095,6 +2622,9 @@ class _EditorScreenState extends State<EditorScreen> {
 
       case EditorTool.sticker:
         return _stickerPanel();
+
+      case EditorTool.overlay:
+        return _overlayPanel();
 
       case EditorTool.fx:
         return Column(
@@ -2760,10 +3290,10 @@ class _EditorScreenState extends State<EditorScreen> {
                   ],
                 ),
                 Slider(
-                  value: clip.speedSegments[i].speed.clamp(0.25, 2.0),
+                  value: clip.speedSegments[i].speed.clamp(0.25, 4.0),
                   min: 0.25,
-                  max: 2.0,
-                  divisions: 7,
+                  max: 4.0,
+                  divisions: 15,
                   label: '${clip.speedSegments[i].speed}x',
                   onChanged: (v) => setState(
                     () => clip.speedSegments[i] = SpeedSegment(
@@ -2782,7 +3312,8 @@ class _EditorScreenState extends State<EditorScreen> {
           onPressed: () async {
             // Split at the playhead (in trimmed-clip source ms).
             final localOut = _playheadMs - _clipStartMs(_selectedClip);
-            final srcMs = (localOut * clip.speed)
+            final srcMs = clip
+                .sourceMsAtOutput(localOut)
                 .round()
                 .clamp(300, trimLen - 300);
             if (srcMs <= 300 || srcMs >= trimLen - 300) {
@@ -2952,6 +3483,132 @@ class _EditorScreenState extends State<EditorScreen> {
                 color: EdivisonTheme.textMuted,
                 fontSize: 12,
               )),
+        ],
+      ],
+    );
+  }
+
+  Widget _overlayPanel() {
+    final selected = _selectedOverlay != null &&
+            _selectedOverlay! < project.overlays.length
+        ? project.overlays[_selectedOverlay!]
+        : null;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const PanelTitle('Overlay — picture in picture'),
+        Row(
+          children: [
+            OutlinedButton.icon(
+              onPressed: () => _addOverlay('video'),
+              icon: const Icon(Icons.video_collection_outlined, size: 18),
+              label: const Text('Add video'),
+            ),
+            const SizedBox(width: 10),
+            OutlinedButton.icon(
+              onPressed: () => _addOverlay('image'),
+              icon: const Icon(Icons.image_outlined, size: 18),
+              label: const Text('Add image'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 6),
+        const Text(
+          'Video overlays show their first frame in the preview; the '
+          'export plays the full video. Drag an overlay on the preview '
+          'to move it, or drag its block on the Overlay lane.',
+          style: TextStyle(
+            color: EdivisonTheme.textMuted,
+            fontSize: 12,
+          ),
+        ),
+        if (selected != null) ...[
+          const SizedBox(height: 12),
+          Text(
+            selected.isVideo ? 'Selected: video overlay' : 'Selected: image overlay',
+            style: const TextStyle(fontWeight: FontWeight.w600),
+          ),
+          PanelSlider(
+            label: 'Size',
+            value: selected.widthFrac,
+            min: 0.1,
+            max: 1.0,
+            valueLabel: '${(selected.widthFrac * 100).round()}%',
+            onChanged: (v) =>
+                setState(() => selected.widthFrac = v),
+            onChangeEnd: (_) => _save(),
+          ),
+          PanelSlider(
+            label: 'Starts',
+            value: selected.startMs.toDouble().clamp(0, project.totalMs),
+            min: 0,
+            max: project.totalMs > 0 ? project.totalMs : 1,
+            valueLabel: _fmt(selected.startMs.toDouble()),
+            onChanged: (v) => setState(() {
+              selected.startMs = v.round();
+              if (selected.endMs <= selected.startMs) {
+                selected.endMs = (selected.startMs + 1000)
+                    .clamp(0, project.totalMs.round());
+              }
+            }),
+            onChangeEnd: (_) => _save(),
+          ),
+          PanelSlider(
+            label: 'Ends',
+            value: selected.endMs.toDouble().clamp(0, project.totalMs),
+            min: 0,
+            max: project.totalMs > 0 ? project.totalMs : 1,
+            valueLabel: _fmt(selected.endMs.toDouble()),
+            onChanged: (v) => setState(() {
+              selected.endMs = v.round();
+              if (selected.endMs <= selected.startMs) {
+                selected.startMs = math.max(0, selected.endMs - 1000);
+              }
+            }),
+            onChangeEnd: (_) => _save(),
+          ),
+          if (selected.isVideo)
+            PanelSlider(
+              label: 'Volume',
+              value: selected.volume,
+              min: 0,
+              max: 1,
+              valueLabel: '${(selected.volume * 100).round()}%',
+              onChanged: (v) => setState(() => selected.volume = v),
+              onChangeEnd: (_) => _save(),
+            ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () async {
+              _pushUndo();
+              setState(() {
+                project.overlays.removeAt(_selectedOverlay!);
+                _selectedOverlay = null;
+              });
+              await _save();
+            },
+            icon: const Icon(Icons.delete_outline, size: 18),
+            label: const Text('Delete overlay'),
+          ),
+        ],
+        if (project.overlays.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            children: [
+              for (var i = 0; i < project.overlays.length; i++)
+                OptionChip(
+                  label:
+                      '${project.overlays[i].isVideo ? 'Video' : 'Image'} ${i + 1}',
+                  selected: _selectedOverlay == i,
+                  onTap: () => setState(() {
+                    _selectedOverlay = i;
+                    _selectedText = null;
+                    _selectedSticker = null;
+                  }),
+                ),
+            ],
+          ),
         ],
       ],
     );

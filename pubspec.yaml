@@ -1,7 +1,7 @@
 name: edivison
 description: "Edivison — a simple, VN-style video editor for Android. Trim, split, filters, text, music, speed, stickers and 1080p export. Free, no account, no watermark."
 publish_to: "none"
-version: 1.1.0+2
+version: 1.2.0+3
 
 environment:
   sdk: ">=3.10.0 <4.0.0"
@@ -23,6 +23,9 @@ dependencies:
   permission_handler: ^11.0.0
   # Save the exported video to the Gallery
   gal: ^2.0.0
+  # Share the exported video (Android Sharesheet) as a fallback when the
+  # Gallery save fails, so the file can always leave the app
+  share_plus: ^11.0.0
 
   # Video processing / export (FFmpeg 8.1.2).
   # ffmpeg_kit_flutter (arthenica) is archived and no longer maintained, so this
