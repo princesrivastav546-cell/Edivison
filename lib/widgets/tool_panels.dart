@@ -79,7 +79,104 @@ class PanelTitle extends StatelessWidget {
   }
 }
 
-/// A selectable chip (used for filters, speeds, transitions).
+/// A labelled slider row used by the tool panels (volume, fades, filter
+/// intensity, adjustments, durations, ...).
+class PanelSlider extends StatelessWidget {
+  const PanelSlider({
+    super.key,
+    required this.label,
+    required this.value,
+    required this.min,
+    required this.max,
+    required this.onChanged,
+    this.onChangeEnd,
+    this.valueLabel,
+  });
+
+  final String label;
+  final double value;
+  final double min;
+  final double max;
+  final ValueChanged<double> onChanged;
+  final ValueChanged<double>? onChangeEnd;
+  final String? valueLabel;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        SizedBox(
+          width: 92,
+          child: Text(label, style: const TextStyle(fontSize: 13)),
+        ),
+        Expanded(
+          child: Slider(
+            value: value.clamp(min, max),
+            min: min,
+            max: max,
+            onChanged: onChanged,
+            onChangeEnd: onChangeEnd,
+          ),
+        ),
+        SizedBox(
+          width: 44,
+          child: Text(
+            valueLabel ?? value.toStringAsFixed(2),
+            style: const TextStyle(
+              fontSize: 12,
+              color: EdivisonTheme.textMuted,
+            ),
+            textAlign: TextAlign.right,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// A row of colour swatches (text colour picker). The selected colour gets
+/// a dark ring; colours are plain [Color] values stored as ARGB ints.
+class ColorSwatchRow extends StatelessWidget {
+  const ColorSwatchRow({
+    super.key,
+    required this.colors,
+    required this.selectedValue,
+    required this.onSelect,
+  });
+
+  final List<Color> colors;
+  final int selectedValue;
+  final ValueChanged<int> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    return Wrap(
+      spacing: 10,
+      runSpacing: 10,
+      children: [
+        for (final color in colors)
+          GestureDetector(
+            onTap: () => onSelect(color.value),
+            child: Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                color: color,
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: color.value == selectedValue
+                      ? EdivisonTheme.accentDark
+                      : EdivisonTheme.trackDark,
+                  width: color.value == selectedValue ? 3 : 1,
+                ),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 class OptionChip extends StatelessWidget {
   const OptionChip({
     super.key,

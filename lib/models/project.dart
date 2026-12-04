@@ -1,4 +1,105 @@
 import 'dart:convert';
+import 'dart:io';
+
+/// A keyframe for animating a text overlay or sticker over time.
+///
+/// [timeMs] is the offset in milliseconds from the start of the overlay
+/// (i.e. from its [TextOverlay.startMs] / [StickerItem.startMs] on the
+/// global timeline), NOT an absolute timeline time. Any field left null
+/// keeps the overlay's base value for that property. Export linearly
+/// interpolates between neighbouring keyframes; fewer than 2 keyframes
+/// means the overlay is static.
+class Keyframe {
+  Keyframe({required this.timeMs, this.x, this.y, this.scale, this.opacity});
+
+  final int timeMs;
+  final double? x;
+  final double? y;
+  final double? scale;
+  final double? opacity;
+
+  Map<String, dynamic> toJson() => {
+        'timeMs': timeMs,
+        'x': x,
+        'y': y,
+        'scale': scale,
+        'opacity': opacity,
+      };
+
+  factory Keyframe.fromJson(Map<String, dynamic> json) => Keyframe(
+        timeMs: json['timeMs'] as int? ?? 0,
+        x: (json['x'] as num?)?.toDouble(),
+        y: (json['y'] as num?)?.toDouble(),
+        scale: (json['scale'] as num?)?.toDouble(),
+        opacity: (json['opacity'] as num?)?.toDouble(),
+      );
+}
+
+/// One segment of a clip played at a different speed (speed curve /
+/// velocity edit). [startMs] / [endMs] are within the TRIMMED clip
+/// (0 == clip.trimStartMs), and [speed] is 0.25 - 4.0. Segments must not
+/// overlap; any part of the trimmed clip not covered by a segment plays
+/// at the clip's plain [VideoClip.speed].
+class SpeedSegment {
+  SpeedSegment({
+    required this.startMs,
+    required this.endMs,
+    required this.speed,
+  });
+
+  final int startMs;
+  final int endMs;
+  final double speed;
+
+  Map<String, dynamic> toJson() => {
+        'startMs': startMs,
+        'endMs': endMs,
+        'speed': speed,
+      };
+
+  factory SpeedSegment.fromJson(Map<String, dynamic> json) => SpeedSegment(
+        startMs: json['startMs'] as int? ?? 0,
+        endMs: json['endMs'] as int? ?? 0,
+        speed: (json['speed'] as num?)?.toDouble() ?? 1.0,
+      );
+}
+
+/// An extra audio track mixed under the video (sound effect, second music
+/// track, ...). [startMs] is where it starts on the global timeline;
+/// [trimStartMs] / [trimEndMs] trim inside the audio file (0 end == whole
+/// file). The project's music track and voiceover are separate fields on
+/// [ProjectData]; this list is for anything else.
+class AudioTrack {
+  AudioTrack({
+    required this.path,
+    this.startMs = 0,
+    this.volume = 1.0,
+    this.trimStartMs = 0,
+    this.trimEndMs = 0,
+  });
+
+  final String path;
+  int startMs;
+  double volume;
+  int trimStartMs;
+  int trimEndMs;
+
+  Map<String, dynamic> toJson() => {
+        'path': path,
+        'startMs': startMs,
+        'volume': volume,
+        'trimStartMs': trimStartMs,
+        'trimEndMs': trimEndMs,
+      };
+
+  factory AudioTrack.fromJson(Map<String, dynamic> json) => AudioTrack(
+        path: json['path'] as String? ?? '',
+        startMs: json['startMs'] as int? ?? 0,
+        volume: (json['volume'] as num?)?.toDouble() ?? 1.0,
+        trimStartMs: json['trimStartMs'] as int? ?? 0,
+        trimEndMs: json['trimEndMs'] as int? ?? 0,
+      );
+}
 
 /// A single video clip on the timeline.
 ///
@@ -15,6 +116,14 @@ class VideoClip {
     this.speed = 1.0,
     this.filterId = 'none',
     this.thumbnailPath,
+    this.volume = 1.0,
+    this.muted = false,
+    this.fadeInMs = 0,
+    this.fadeOutMs = 0,
+    this.reverse = false,
+    this.freezeMs = 0,
+    this.chromaKey = false,
+    this.speedSegments = const <SpeedSegment>[],
   }) : trimEndMs = trimEndMs ?? durationMs;
 
   final String path;
@@ -25,8 +134,68 @@ class VideoClip {
   String filterId;
   String? thumbnailPath;
 
-  /// Length of the clip after trimming and speed change.
-  double get outputMs => (trimEndMs - trimStartMs) / speed;
+  /// Per-clip audio level (0.0 - 1.0+). Ignored when [muted] is true.
+  double volume;
+
+  /// When true the clip's own audio is silenced.
+  bool muted;
+
+  /// Audio fade-in / fade-out lengths in milliseconds (0 == no fade).
+  int fadeInMs;
+  int fadeOutMs;
+
+  /// When true the clip plays backwards (video `reverse` + audio
+  /// `areverse`).
+  bool reverse;
+
+  /// Hold the first frame still for this long at the start of the clip.
+  /// The clip's audio is delayed by the same amount.
+  int freezeMs;
+
+  /// When true, the project's chroma-key colour is keyed out of this
+  /// clip (see [ProjectData.chromaColor] / [ProjectData.chromaSimilarity]
+  /// / [ProjectData.chromaBlend]).
+  bool chromaKey;
+
+  /// Per-segment speeds (speed curve). Empty means the whole clip plays
+  /// at [speed].
+  List<SpeedSegment> speedSegments;
+
+  /// Length of the trimmed clip in milliseconds, before any speed change.
+  int get trimmedMs => trimEndMs - trimStartMs;
+
+  /// Length of the clip after trimming, speed changes and the freeze
+  /// hold. This is the clip's length on the export timeline.
+  double get outputMs {
+    var total = 0.0;
+    if (speedSegments.isEmpty) {
+      total = trimmedMs / speed;
+    } else {
+      final segs = List<SpeedSegment>.of(speedSegments)
+        ..sort((a, b) => a.startMs.compareTo(b.startMs));
+      var coveredUntil = 0;
+      for (final seg in segs) {
+        final s = seg.startMs < 0
+            ? 0
+            : (seg.startMs > trimmedMs ? trimmedMs : seg.startMs);
+        final e = seg.endMs < 0
+            ? 0
+            : (seg.endMs > trimmedMs ? trimmedMs : seg.endMs);
+        if (e <= s) continue;
+        // Any gap before this segment plays at the plain clip speed.
+        if (s > coveredUntil) {
+          total += (s - coveredUntil) / speed;
+        }
+        final sp = seg.speed.clamp(0.25, 4.0).toDouble();
+        total += (e - s) / sp;
+        if (e > coveredUntil) coveredUntil = e;
+      }
+      if (coveredUntil < trimmedMs) {
+        total += (trimmedMs - coveredUntil) / speed;
+      }
+    }
+    return total + freezeMs;
+  }
 
   Map<String, dynamic> toJson() => {
         'path': path,
@@ -36,6 +205,14 @@ class VideoClip {
         'speed': speed,
         'filterId': filterId,
         'thumbnailPath': thumbnailPath,
+        'volume': volume,
+        'muted': muted,
+        'fadeInMs': fadeInMs,
+        'fadeOutMs': fadeOutMs,
+        'reverse': reverse,
+        'freezeMs': freezeMs,
+        'chromaKey': chromaKey,
+        'speedSegments': speedSegments.map((s) => s.toJson()).toList(),
       };
 
   factory VideoClip.fromJson(Map<String, dynamic> json) => VideoClip(
@@ -46,11 +223,22 @@ class VideoClip {
         speed: (json['speed'] as num?)?.toDouble() ?? 1.0,
         filterId: json['filterId'] as String? ?? 'none',
         thumbnailPath: json['thumbnailPath'] as String?,
+        volume: (json['volume'] as num?)?.toDouble() ?? 1.0,
+        muted: json['muted'] as bool? ?? false,
+        fadeInMs: json['fadeInMs'] as int? ?? 0,
+        fadeOutMs: json['fadeOutMs'] as int? ?? 0,
+        reverse: json['reverse'] as bool? ?? false,
+        freezeMs: json['freezeMs'] as int? ?? 0,
+        chromaKey: json['chromaKey'] as bool? ?? false,
+        speedSegments: (json['speedSegments'] as List<dynamic>? ?? [])
+            .map((e) => SpeedSegment.fromJson(e as Map<String, dynamic>))
+            .toList(),
       );
 }
 
-/// Text drawn on top of the video. [x] / [y] are relative positions
-/// (0.0 - 1.0) across the video frame. Times are on the global timeline.
+/// Text drawn on top of the video. [x] / [y] are the CENTRE of the text
+/// as fractions (0.0 - 1.0) of the frame — the same anchor the export
+/// uses (`x='w*<x>-text_w/2'`). Times are on the global timeline.
 class TextOverlay {
   TextOverlay({
     required this.text,
@@ -60,6 +248,9 @@ class TextOverlay {
     this.color = 0xFFFFFFFF,
     this.startMs = 0,
     this.endMs = 0,
+    this.fontFamily = 'Roboto',
+    this.animation = 'none',
+    this.keyframes = const <Keyframe>[],
   });
 
   final String text;
@@ -70,6 +261,18 @@ class TextOverlay {
   int startMs;
   int endMs;
 
+  /// 'Roboto' | 'DejaVuSans' | 'NotoSansDevanagari' — bundled fonts,
+  /// see the font assets in pubspec.yaml.
+  String fontFamily;
+
+  /// 'none' | 'fade' | 'slideUp' | 'slideLeft' | 'pop' | 'typewriter'.
+  /// 'typewriter' is rendered as an opacity fade-in at export (FFmpeg
+  /// drawtext cannot reveal text character by character).
+  String animation;
+
+  /// Animation keyframes; times are offsets from [startMs]. See [Keyframe].
+  List<Keyframe> keyframes;
+
   Map<String, dynamic> toJson() => {
         'text': text,
         'x': x,
@@ -78,6 +281,9 @@ class TextOverlay {
         'color': color,
         'startMs': startMs,
         'endMs': endMs,
+        'fontFamily': fontFamily,
+        'animation': animation,
+        'keyframes': keyframes.map((k) => k.toJson()).toList(),
       };
 
   factory TextOverlay.fromJson(Map<String, dynamic> json) => TextOverlay(
@@ -88,11 +294,17 @@ class TextOverlay {
         color: json['color'] as int? ?? 0xFFFFFFFF,
         startMs: json['startMs'] as int? ?? 0,
         endMs: json['endMs'] as int? ?? 0,
+        fontFamily: json['fontFamily'] as String? ?? 'Roboto',
+        animation: json['animation'] as String? ?? 'none',
+        keyframes: (json['keyframes'] as List<dynamic>? ?? [])
+            .map((e) => Keyframe.fromJson(e as Map<String, dynamic>))
+            .toList(),
       );
 }
 
 /// An emoji sticker placed on the video. Rendered to a PNG at export time
 /// (see StickerRenderer) and composited with FFmpeg's overlay filter.
+/// [x] / [y] are the CENTRE of the sticker as fractions of the frame.
 class StickerItem {
   StickerItem({
     required this.emoji,
@@ -101,6 +313,7 @@ class StickerItem {
     this.size = 120,
     this.startMs = 0,
     this.endMs = 0,
+    this.keyframes = const <Keyframe>[],
   });
 
   final String emoji;
@@ -110,6 +323,9 @@ class StickerItem {
   int startMs;
   int endMs;
 
+  /// Animation keyframes; times are offsets from [startMs]. See [Keyframe].
+  List<Keyframe> keyframes;
+
   Map<String, dynamic> toJson() => {
         'emoji': emoji,
         'x': x,
@@ -117,6 +333,7 @@ class StickerItem {
         'size': size,
         'startMs': startMs,
         'endMs': endMs,
+        'keyframes': keyframes.map((k) => k.toJson()).toList(),
       };
 
   factory StickerItem.fromJson(Map<String, dynamic> json) => StickerItem(
@@ -126,6 +343,9 @@ class StickerItem {
         size: (json['size'] as num?)?.toDouble() ?? 120,
         startMs: json['startMs'] as int? ?? 0,
         endMs: json['endMs'] as int? ?? 0,
+        keyframes: (json['keyframes'] as List<dynamic>? ?? [])
+            .map((e) => Keyframe.fromJson(e as Map<String, dynamic>))
+            .toList(),
       );
 }
 
@@ -173,7 +393,9 @@ class FilterPreset {
     FilterPreset(
       id: 'warm',
       name: 'Warm',
-      ffmpegFilter: 'eq=brightness=0.02:saturation=1.25,colortemperature=temperature=6500',
+      // Lower Kelvin = warmer. (Was 6500 before, which is neutral and
+      // made "Warm" do almost nothing while "Cool" warmed the video.)
+      ffmpegFilter: 'eq=brightness=0.02:saturation=1.25,colortemperature=temperature=4500',
       previewMatrix: <double>[
         1.15, 0, 0, 0, 12, //
         0, 1.02, 0, 0, 0, //
@@ -184,7 +406,8 @@ class FilterPreset {
     FilterPreset(
       id: 'cool',
       name: 'Cool',
-      ffmpegFilter: 'eq=brightness=0.02:saturation=1.15,colortemperature=temperature=4500',
+      // Higher Kelvin = cooler.
+      ffmpegFilter: 'eq=brightness=0.02:saturation=1.15,colortemperature=temperature=8000',
       previewMatrix: <double>[
         0.9, 0, 0, 0, 0, //
         0, 1.0, 0, 0, 0, //
@@ -242,8 +465,11 @@ class FilterPreset {
       all.firstWhere((f) => f.id == id, orElse: () => all.first);
 }
 
-/// How clips join together on export.
-enum TransitionType { none, fade }
+/// How clips join together on export. The FFmpeg `xfade` transition used
+/// for each value is: none — plain concat; fade — `fade`; wipeLeft —
+/// `wipeleft`; slideLeft — `slideleft`; dissolve — `dissolve`;
+/// circleOpen — `circleopen`.
+enum TransitionType { none, fade, wipeLeft, slideLeft, dissolve, circleOpen }
 
 /// A whole editing project. Saved as JSON in the app documents directory
 /// (see ProjectStore) so projects survive app restarts.
@@ -260,6 +486,24 @@ class ProjectData {
     this.musicVolume = 0.7,
     this.transition = TransitionType.none,
     this.exportHeight = 1080,
+    this.canvas = 'source',
+    this.rotation = 0,
+    this.flipH = false,
+    this.flipV = false,
+    this.filterIntensity = 1.0,
+    this.brightness = 0.0,
+    this.contrast = 1.0,
+    this.saturation = 1.0,
+    this.exportFps = 30,
+    this.exportBitrateKbps = 0,
+    this.voiceoverPath,
+    this.voiceoverVolume = 1.0,
+    this.chromaColor = 0xFF00FF00,
+    this.chromaSimilarity = 0.3,
+    this.chromaBlend = 0.1,
+    this.musicTrimStartMs = 0,
+    this.musicOffsetMs = 0,
+    this.audioTracks = const <AudioTrack>[],
   });
 
   final String id;
@@ -274,9 +518,89 @@ class ProjectData {
   TransitionType transition;
   int exportHeight;
 
-  /// Total timeline length after trims and speed changes.
+  /// Export canvas: 'source' | '9:16' | '16:9' | '1:1' | '4:3'.
+  /// 'source' keeps the first clip's aspect (see [exportWidth]).
+  String canvas;
+
+  /// Clockwise rotation in degrees: 0 | 90 | 180 | 270.
+  int rotation;
+
+  /// Mirror horizontally / vertically.
+  bool flipH;
+  bool flipV;
+
+  /// Strength of the per-clip filter presets, 0.0 - 1.0 (1.0 == full).
+  /// eq-based presets are scaled smoothly; non-eq presets (mono, sepia)
+  /// apply in full when intensity >= 0.5 and are skipped below that.
+  double filterIntensity;
+
+  /// Global adjustments applied on top of the presets: brightness
+  /// -1.0 - 1.0 (0 == unchanged), contrast and saturation multipliers
+  /// (1.0 == unchanged).
+  double brightness;
+  double contrast;
+  double saturation;
+
+  /// Export frame rate (e.g. 24 / 30 / 60).
+  int exportFps;
+
+  /// Export video bitrate in kbps. 0 == constant-quality mode (CRF 23).
+  int exportBitrateKbps;
+
+  /// Recorded voiceover file, mixed under the video like the music track.
+  String? voiceoverPath;
+  double voiceoverVolume;
+
+  /// Chroma-key settings for clips with [VideoClip.chromaKey] set.
+  /// [chromaColor] is an ARGB colour (green by default).
+  int chromaColor;
+  double chromaSimilarity;
+  double chromaBlend;
+
+  /// Music trim / placement: skip this far into the music file, and
+  /// delay the music by this much on the timeline.
+  int musicTrimStartMs;
+  int musicOffsetMs;
+
+  /// Extra audio tracks mixed in at their [AudioTrack.startMs].
+  List<AudioTrack> audioTracks;
+
+  /// Total timeline length after trims and speed changes. With a
+  /// transition other than [TransitionType.none] the xfade overlaps
+  /// shorten the output; use [VideoExporter] for the exact export length.
   double get totalMs =>
       clips.fold(0.0, (sum, c) => sum + c.outputMs);
+
+  /// Export frame width for [exportHeight] and [canvas]. 'source' uses
+  /// the first clip's aspect; the model stores no clip dimensions, so
+  /// 'source' falls back to 16:9 here (the exporter still pads every
+  /// clip to this canvas, so mixed-orientation projects export cleanly).
+  /// Always even, as H.264 requires.
+  int get exportWidth {
+    final h = exportHeight;
+    double w;
+    switch (canvas) {
+      case '16:9':
+        w = h * 16 / 9;
+      case '9:16':
+        w = h * 9 / 16;
+      case '1:1':
+        w = h.toDouble();
+      case '4:3':
+        w = h * 4 / 3;
+      case 'source':
+      default:
+        w = h * 16 / 9;
+    }
+    final even = (w / 2).round() * 2;
+    return even < 2 ? 2 : even;
+  }
+
+  /// True when any clip's source file no longer exists on disk. Such a
+  /// project is still listed (see ProjectStore.loadAll) so the user can
+  /// relink or delete it instead of it silently vanishing.
+  bool get hasMissingMedia =>
+      clips.any((c) => !File(c.path).existsSync());
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -290,6 +614,24 @@ class ProjectData {
         'musicVolume': musicVolume,
         'transition': transition.name,
         'exportHeight': exportHeight,
+        'canvas': canvas,
+        'rotation': rotation,
+        'flipH': flipH,
+        'flipV': flipV,
+        'filterIntensity': filterIntensity,
+        'brightness': brightness,
+        'contrast': contrast,
+        'saturation': saturation,
+        'exportFps': exportFps,
+        'exportBitrateKbps': exportBitrateKbps,
+        'voiceoverPath': voiceoverPath,
+        'voiceoverVolume': voiceoverVolume,
+        'chromaColor': chromaColor,
+        'chromaSimilarity': chromaSimilarity,
+        'chromaBlend': chromaBlend,
+        'musicTrimStartMs': musicTrimStartMs,
+        'musicOffsetMs': musicOffsetMs,
+        'audioTracks': audioTracks.map((a) => a.toJson()).toList(),
       };
 
   factory ProjectData.fromJson(Map<String, dynamic> json) => ProjectData(
@@ -314,6 +656,27 @@ class ProjectData {
           orElse: () => TransitionType.none,
         ),
         exportHeight: json['exportHeight'] as int? ?? 1080,
+        canvas: json['canvas'] as String? ?? 'source',
+        rotation: json['rotation'] as int? ?? 0,
+        flipH: json['flipH'] as bool? ?? false,
+        flipV: json['flipV'] as bool? ?? false,
+        filterIntensity: (json['filterIntensity'] as num?)?.toDouble() ?? 1.0,
+        brightness: (json['brightness'] as num?)?.toDouble() ?? 0.0,
+        contrast: (json['contrast'] as num?)?.toDouble() ?? 1.0,
+        saturation: (json['saturation'] as num?)?.toDouble() ?? 1.0,
+        exportFps: json['exportFps'] as int? ?? 30,
+        exportBitrateKbps: json['exportBitrateKbps'] as int? ?? 0,
+        voiceoverPath: json['voiceoverPath'] as String?,
+        voiceoverVolume: (json['voiceoverVolume'] as num?)?.toDouble() ?? 1.0,
+        chromaColor: json['chromaColor'] as int? ?? 0xFF00FF00,
+        chromaSimilarity:
+            (json['chromaSimilarity'] as num?)?.toDouble() ?? 0.3,
+        chromaBlend: (json['chromaBlend'] as num?)?.toDouble() ?? 0.1,
+        musicTrimStartMs: json['musicTrimStartMs'] as int? ?? 0,
+        musicOffsetMs: json['musicOffsetMs'] as int? ?? 0,
+        audioTracks: (json['audioTracks'] as List<dynamic>? ?? [])
+            .map((e) => AudioTrack.fromJson(e as Map<String, dynamic>))
+            .toList(),
       );
 
   String toJsonString() => jsonEncode(toJson());

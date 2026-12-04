@@ -1,31 +1,79 @@
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:audioplayers/audioplayers.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:gal/gal.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:record/record.dart';
 import 'package:video_player/video_player.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../models/project.dart';
+import '../services/export_foreground.dart';
 import '../services/ffmpeg_service.dart';
 import '../services/project_store.dart';
+import '../services/undo_stack.dart';
 import '../services/video_export.dart';
+import '../services/waveform_service.dart';
 import '../theme.dart';
 import '../widgets/timeline_widget.dart';
 import '../widgets/tool_panels.dart';
 import 'fullscreen_player.dart';
 
-enum EditorTool { none, trim, split, filter, text, music, speed, sticker, fx }
+enum EditorTool {
+  none,
+  trim,
+  split,
+  filter,
+  text,
+  music,
+  speed,
+  sticker,
+  fx,
+  canvas,
+}
 
 const List<String> _stickerEmojis = <String>[
   '😂', '❤️', '🔥', '👍', '🎉', '😎', '✨', '💯', '⭐', '🌙',
   '👑', '🎵', '😍', '🤩', '💥', '🙌',
 ];
 
+const List<Color> _textColors = <Color>[
+  Colors.white,
+  Colors.black,
+  Colors.yellow,
+  Colors.orange,
+  Colors.red,
+  Colors.pink,
+  Colors.green,
+  Colors.cyan,
+  Colors.blue,
+  Colors.purple,
+];
+
+const List<String> _textFonts = <String>[
+  'Roboto',
+  'DejaVuSans',
+  'NotoSansDevanagari',
+];
+
+const List<String> _textAnimations = <String>[
+  'none',
+  'fade',
+  'slideUp',
+  'slideLeft',
+  'pop',
+  'typewriter',
+];
+
 /// The VN-style editor: preview on top, timeline below, tool panels and a
-/// bottom toolbar (Trim, Split, Filter, Text, Music, Speed, Sticker, FX).
+/// bottom toolbar (Trim, Split, Filter, Text, Music, Speed, Sticker, FX,
+/// Canvas).
 class EditorScreen extends StatefulWidget {
   const EditorScreen({super.key, required this.project});
 
@@ -46,19 +94,34 @@ class _EditorScreenState extends State<EditorScreen> {
   bool _overlaysVisible = true;
   double _playheadMs = 0;
   double _zoom = 1.0;
-  String? _waveformPath;
+  Map<int, String?> _waveformPaths = <int, String?>{};
+  Map<int, List<String>> _filmstrips = <int, List<String>>{};
   int? _selectedText;
   int? _selectedSticker;
+  int? _activeKfText;
+  int? _activeKfSticker;
   bool _exporting = false;
   bool _advancingClip = false;
+  bool _clipLoadFailed = false;
   final TextEditingController _newTextController = TextEditingController();
+  final UndoStack _undoStack = UndoStack();
+
+  // Preview audio: one player per audible track (music, voiceover, detached
+  // audio tracks), all driven from the global playhead.
+  final AudioPlayer _musicPlayer = AudioPlayer();
+  final AudioPlayer _voiceoverPlayer = AudioPlayer();
+  final List<AudioPlayer> _trackPlayers = <AudioPlayer>[];
+  String? _musicSourcePath;
+  String? _voiceoverSourcePath;
+  final AudioRecorder _recorder = AudioRecorder();
+  bool _recording = false;
 
   @override
   void initState() {
     super.initState();
     if (project.clips.isNotEmpty) {
       _loadClip(0);
-      _refreshWaveform();
+      _refreshWaveforms();
       _ensureThumbnails();
     }
   }
@@ -67,9 +130,58 @@ class _EditorScreenState extends State<EditorScreen> {
   void dispose() {
     _controller?.removeListener(_onControllerUpdate);
     _controller?.dispose();
+    _musicPlayer.dispose();
+    _voiceoverPlayer.dispose();
+    for (final p in _trackPlayers) {
+      p.dispose();
+    }
+    _recorder.dispose();
     _newTextController.dispose();
     ProjectStore.save(project);
     super.dispose();
+  }
+
+  // ---- undo / redo ---------------------------------------------------------
+
+  void _pushUndo() => _undoStack.push(project);
+
+  Future<void> _applySnapshotAndReload(String snapshot) async {
+    UndoStack.restoreInto(project, snapshot);
+    _selectedClip = project.clips.isEmpty
+        ? 0
+        : _selectedClip.clamp(0, project.clips.length - 1);
+    _selectedText = null;
+    _selectedSticker = null;
+    _activeKfText = null;
+    _activeKfSticker = null;
+    _playheadMs = 0;
+    _musicSourcePath = null;
+    _voiceoverSourcePath = null;
+    await _save();
+    if (project.clips.isNotEmpty) {
+      await _loadClip(_selectedClip);
+      _refreshWaveforms();
+      _ensureThumbnails();
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _doUndo() async {
+    final snapshot = _undoStack.undo(project.toJsonString());
+    if (snapshot == null) {
+      _snack('Nothing to undo.');
+      return;
+    }
+    await _applySnapshotAndReload(snapshot);
+  }
+
+  Future<void> _doRedo() async {
+    final snapshot = _undoStack.redo(project.toJsonString());
+    if (snapshot == null) {
+      _snack('Nothing to redo.');
+      return;
+    }
+    await _applySnapshotAndReload(snapshot);
   }
 
   // ---- clip loading & playback -------------------------------------------
@@ -82,37 +194,74 @@ class _EditorScreenState extends State<EditorScreen> {
     return start;
   }
 
+  /// Effective preview speed for the selected clip at the current playhead:
+  /// the speed segment covering the playhead wins, else the clip speed.
+  double _effectiveSpeed() {
+    final clip = project.clips[_selectedClip];
+    if (clip.speedSegments.isEmpty) return clip.speed;
+    final localOut = _playheadMs - _clipStartMs(_selectedClip);
+    final srcMs = (localOut * clip.speed).round();
+    for (final seg in clip.speedSegments) {
+      if (srcMs >= seg.startMs && srcMs < seg.endMs) return seg.speed;
+    }
+    return clip.speed;
+  }
+
   Future<void> _loadClip(int index,
       {int startMs = 0, bool autoplay = false}) async {
     if (index < 0 || index >= project.clips.length) return;
+    final clip = project.clips[index];
+    final controller = VideoPlayerController.file(File(clip.path));
+    // P0-12: only assign the controller after initialize() succeeds, so a
+    // broken clip shows an error state with Retry instead of spinning.
+    try {
+      await controller.initialize();
+    } catch (_) {
+      await controller.dispose();
+      // Drop the previous clip's controller too, so the preview shows the
+      // error state with Retry instead of a stale clip.
+      final old = _controller;
+      if (old != null) {
+        old.removeListener(_onControllerUpdate);
+        await old.dispose();
+      }
+      if (mounted) {
+        setState(() {
+          _clipLoadFailed = true;
+          _controller = null;
+        });
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not open this video.')),
+        );
+      }
+      return;
+    }
     final old = _controller;
     if (old != null) {
       old.removeListener(_onControllerUpdate);
       await old.dispose();
     }
-    final clip = project.clips[index];
-    final controller = VideoPlayerController.file(File(clip.path));
-    setState(() {
+    if (mounted) {
+      setState(() {
+        _controller = controller;
+        _selectedClip = index;
+        _clipLoadFailed = false;
+      });
+    } else {
       _controller = controller;
       _selectedClip = index;
-    });
-    try {
-      await controller.initialize();
-      controller.addListener(_onControllerUpdate);
-      await controller.setPlaybackSpeed(clip.speed);
-      await controller.setVolume(_muted ? 0 : 1);
-      final seekMs = startMs.clamp(clip.trimStartMs, clip.trimEndMs);
-      await controller.seekTo(Duration(milliseconds: seekMs));
-      if (autoplay || _isPlaying) {
-        await controller.play();
-        _isPlaying = true;
-      }
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Could not open this video.')),
-        );
-      }
+      _clipLoadFailed = false;
+    }
+    controller.addListener(_onControllerUpdate);
+    await controller.setPlaybackSpeed(clip.speed);
+    await controller.setVolume(
+      _muted ? 0 : (clip.muted ? 0 : clip.volume),
+    );
+    final seekMs = startMs.clamp(clip.trimStartMs, clip.trimEndMs);
+    await controller.seekTo(Duration(milliseconds: seekMs));
+    if (autoplay || _isPlaying) {
+      await controller.play();
+      _isPlaying = true;
     }
   }
 
@@ -122,8 +271,6 @@ class _EditorScreenState extends State<EditorScreen> {
     final clip = project.clips[_selectedClip];
     final posMs = controller.value.position.inMilliseconds;
     // Reached the end of the trimmed clip: move to the next clip.
-    // Defer the switch so we never dispose the controller from inside
-    // its own listener, and guard against double-advance.
     if (posMs >= clip.trimEndMs - 120 && !_advancingClip) {
       _advancingClip = true;
       if (_selectedClip + 1 < project.clips.length) {
@@ -135,6 +282,7 @@ class _EditorScreenState extends State<EditorScreen> {
         });
       } else {
         controller.pause();
+        _pauseAllAudio();
         _advancingClip = false;
         if (mounted) {
           setState(() {
@@ -147,7 +295,14 @@ class _EditorScreenState extends State<EditorScreen> {
     }
     final global = _clipStartMs(_selectedClip) +
         (posMs - clip.trimStartMs) / clip.speed;
-    // Update the playhead ~10x a second; enough for the UI, cheap on CPU.
+    // Speed segments: keep the preview speed in step with the segment
+    // under the playhead.
+    if (clip.speedSegments.isNotEmpty) {
+      final want = _effectiveSpeed();
+      if ((controller.value.playbackSpeed - want).abs() > 0.01) {
+        controller.setPlaybackSpeed(want);
+      }
+    }
     if ((global - _playheadMs).abs() > 90) {
       if (mounted) setState(() => _playheadMs = global);
     }
@@ -176,6 +331,7 @@ class _EditorScreenState extends State<EditorScreen> {
       await controller.seekTo(Duration(milliseconds: localMs));
     }
     if (mounted) setState(() => _playheadMs = target);
+    await _syncAudio(playing: _isPlaying);
   }
 
   Future<void> _togglePlay() async {
@@ -183,14 +339,15 @@ class _EditorScreenState extends State<EditorScreen> {
     if (controller == null || project.clips.isEmpty) return;
     if (_isPlaying) {
       await controller.pause();
+      await _pauseAllAudio();
       setState(() => _isPlaying = false);
     } else {
       if (_playheadMs >= project.totalMs - 100) {
         await _seekToGlobal(0);
       }
-      // _seekToGlobal may have replaced the controller, so re-read it.
       await _controller?.play();
       if (mounted) setState(() => _isPlaying = true);
+      await _syncAudio(playing: true);
     }
   }
 
@@ -202,10 +359,121 @@ class _EditorScreenState extends State<EditorScreen> {
         .showSnackBar(SnackBar(content: Text(message)));
   }
 
+  // ---- preview audio (P0-3) ------------------------------------------------
+
+  Future<void> _ensureTrackPlayers() async {
+    while (_trackPlayers.length < project.audioTracks.length) {
+      _trackPlayers.add(AudioPlayer());
+    }
+    while (_trackPlayers.length > project.audioTracks.length) {
+      await _trackPlayers.removeLast().dispose();
+    }
+  }
+
+  /// Seek one player to [positionMs] (clamped >= 0) and play/pause it.
+  /// When [positionMs] is null the track is not audible at this playhead
+  /// position, so it is paused.
+  Future<void> _drivePlayer(
+    AudioPlayer player,
+    String path,
+    String? currentSource,
+    int? positionMs,
+    double volume,
+    bool playing,
+  ) async {
+    if (positionMs == null) {
+      await player.pause();
+      return;
+    }
+    if (currentSource != path) {
+      try {
+        await player.setSourceDeviceFile(path);
+      } catch (_) {
+        return;
+      }
+    }
+    await player.setVolume(volume.clamp(0.0, 1.0));
+    try {
+      await player.seek(Duration(milliseconds: positionMs));
+    } catch (_) {}
+    if (playing) {
+      await player.resume();
+    } else {
+      await player.pause();
+    }
+  }
+
+  /// Sync music / voiceover / detached-audio players to the global playhead.
+  Future<void> _syncAudio({required bool playing}) async {
+    if (project.musicPath != null) {
+      final pos = _playheadMs - project.musicOffsetMs + project.musicTrimStartMs;
+      await _drivePlayer(
+        _musicPlayer,
+        project.musicPath!,
+        _musicSourcePath,
+        pos < 0 ? null : pos.round(),
+        project.musicVolume,
+        playing,
+      );
+      _musicSourcePath = project.musicPath;
+    } else {
+      await _musicPlayer.pause();
+      _musicSourcePath = null;
+    }
+    if (project.voiceoverPath != null) {
+      await _drivePlayer(
+        _voiceoverPlayer,
+        project.voiceoverPath!,
+        _voiceoverSourcePath,
+        _playheadMs.round(),
+        project.voiceoverVolume,
+        playing,
+      );
+      _voiceoverSourcePath = project.voiceoverPath;
+    } else {
+      await _voiceoverPlayer.pause();
+      _voiceoverSourcePath = null;
+    }
+    await _ensureTrackPlayers();
+    for (var i = 0; i < project.audioTracks.length; i++) {
+      final track = project.audioTracks[i];
+      final pos = _playheadMs - track.startMs + track.trimStartMs;
+      final inRange = pos >= 0 &&
+          (track.trimEndMs <= 0 || pos <= track.trimEndMs);
+      await _drivePlayer(
+        _trackPlayers[i],
+        track.path,
+        null, // re-seek every sync: tracks are short and positions move
+        inRange ? pos.round() : null,
+        track.volume,
+        playing,
+      );
+    }
+  }
+
+  Future<void> _pauseAllAudio() async {
+    await _musicPlayer.pause();
+    await _voiceoverPlayer.pause();
+    for (final p in _trackPlayers) {
+      await p.pause();
+    }
+  }
+
+  Future<void> _stopAllAudio() async {
+    await _musicPlayer.stop();
+    await _voiceoverPlayer.stop();
+    for (final p in _trackPlayers) {
+      await p.stop();
+    }
+    _musicSourcePath = null;
+    _voiceoverSourcePath = null;
+  }
+
   // ---- clip operations ----------------------------------------------------
 
   Future<void> _ensureThumbnails() async {
-    for (final clip in project.clips) {
+    for (var i = 0; i < project.clips.length; i++) {
+      final clip = project.clips[i];
       if (clip.thumbnailPath == null ||
           !File(clip.thumbnailPath!).existsSync()) {
         final thumb = await FfmpegService.makeThumbnail(
@@ -218,33 +486,50 @@ class _EditorScreenState extends State<EditorScreen> {
           await _save();
         }
       }
+      // Filmstrip: frames at 25/50/75% of the trimmed range.
+      final frames = <String>[];
+      final span = clip.trimEndMs - clip.trimStartMs;
+      for (final frac in <double>[0.25, 0.5, 0.75]) {
+        final at = clip.trimStartMs + (span * frac).round();
+        final thumb = await FfmpegService.makeThumbnail(clip.path, at);
+        if (thumb != null) frames.add(thumb);
+      }
+      if (frames.isNotEmpty && mounted) {
+        setState(() => _filmstrips[i] = frames);
+      }
     }
   }
 
-  Future<void> _refreshWaveform() async {
-    if (project.clips.isEmpty) return;
-    final path = await FfmpegService.makeWaveform(
-      project.clips[_selectedClip].path,
-    );
-    if (mounted && path != null) setState(() => _waveformPath = path);
+  Future<void> _refreshWaveforms() async {
+    final paths = await WaveformService.waveformsFor(project);
+    if (mounted) setState(() => _waveformPaths = paths);
   }
 
   Future<void> _addClip() async {
     final picked = await ImagePicker().pickVideo(source: ImageSource.gallery);
     if (picked == null) return;
-    final duration =
-        await FfmpegService.getDurationMs(picked.path) ?? 0;
+    // Copy into app storage so the project survives gallery/cache cleanup.
+    var videoPath = picked.path;
+    try {
+      videoPath = await ProjectStore.copyMediaToAppStorage(picked.path);
+    } catch (_) {
+      // Fall back to the picked path if the copy fails.
+    }
+    final duration = await FfmpegService.getDurationMs(videoPath) ?? 0;
     if (duration <= 0) {
       _snack('Could not read that video.');
       return;
     }
-    final clip = VideoClip(path: picked.path, durationMs: duration);
+    _pushUndo();
+    final clip = VideoClip(path: videoPath, durationMs: duration);
     clip.thumbnailPath = await FfmpegService.makeThumbnail(
-      picked.path,
+      videoPath,
       (duration / 2).round(),
     );
     setState(() => project.clips.add(clip));
     await _save();
+    _refreshWaveforms();
+    _ensureThumbnails();
     _snack('Clip added.');
   }
 
@@ -252,13 +537,13 @@ class _EditorScreenState extends State<EditorScreen> {
     if (project.clips.isEmpty) return;
     final clip = project.clips[_selectedClip];
     final localOut = _playheadMs - _clipStartMs(_selectedClip);
-    final sourceMs =
-        (clip.trimStartMs + localOut * clip.speed).round();
+    final sourceMs = (clip.trimStartMs + localOut * clip.speed).round();
     if (sourceMs <= clip.trimStartMs + 300 ||
         sourceMs >= clip.trimEndMs - 300) {
       _snack('Move the playhead inside the clip to split it.');
       return;
     }
+    _pushUndo();
     final second = VideoClip(
       path: clip.path,
       durationMs: clip.durationMs,
@@ -268,17 +553,28 @@ class _EditorScreenState extends State<EditorScreen> {
       filterId: clip.filterId,
       thumbnailPath: clip.thumbnailPath,
     );
+    second.volume = clip.volume;
+    second.muted = clip.muted;
+    second.fadeInMs = clip.fadeInMs;
+    second.fadeOutMs = clip.fadeOutMs;
+    second.reverse = clip.reverse;
+    second.freezeMs = clip.freezeMs;
+    second.chromaKey = clip.chromaKey;
+    second.speedSegments = List<SpeedSegment>.of(clip.speedSegments);
     setState(() {
       clip.trimEndMs = sourceMs;
       project.clips.insert(_selectedClip + 1, second);
     });
     await _save();
     await _loadClip(_selectedClip, startMs: clip.trimStartMs);
+    _refreshWaveforms();
     _snack('Clip split.');
   }
 
   Future<void> _removeSelectedClip() async {
     if (project.clips.isEmpty) return;
+    _pushUndo();
+    await _stopAllAudio();
     setState(() {
       project.clips.removeAt(_selectedClip);
       if (_selectedClip >= project.clips.length) {
@@ -296,11 +592,41 @@ class _EditorScreenState extends State<EditorScreen> {
       setState(() => _controller = null);
     } else {
       await _loadClip(_selectedClip.clamp(0, project.clips.length - 1));
-      _refreshWaveform();
+      _refreshWaveforms();
     }
   }
 
-  // ---- music ---------------------------------------------------------------
+  void _onTrimClip(int index, int trimStartMs, int trimEndMs) {
+    if (index < 0 || index >= project.clips.length) return;
+    final clip = project.clips[index];
+    if (trimEndMs - trimStartMs < 300) return;
+    setState(() {
+      clip.trimStartMs = trimStartMs;
+      clip.trimEndMs = trimEndMs;
+    });
+  }
+
+  Future<void> _onReorderClip(int oldIndex, int newIndex) async {
+    if (oldIndex == newIndex) return;
+    if (oldIndex < 0 ||
+        oldIndex >= project.clips.length ||
+        newIndex < 0 ||
+        newIndex >= project.clips.length) {
+      return;
+    }
+    _pushUndo();
+    setState(() {
+      final clip = project.clips.removeAt(oldIndex);
+      project.clips.insert(newIndex, clip);
+      _selectedClip = newIndex;
+      _playheadMs = _clipStartMs(newIndex);
+    });
+    await _save();
+    await _loadClip(newIndex);
+    _refreshWaveforms();
+  }
+
+  // ---- music / voiceover / detached audio ---------------------------------
 
   Future<void> _pickMusic() async {
     final status = await Permission.audio.request();
@@ -309,16 +635,87 @@ class _EditorScreenState extends State<EditorScreen> {
     }
     final result = await FilePicker.platform.pickFiles(type: FileType.audio);
     if (result == null || result.files.single.path == null) return;
+    _pushUndo();
     setState(() {
       project.musicPath = result.files.single.path;
       project.musicName =
           result.files.single.name.replaceAll(RegExp(r'\.[^.]+$'), '');
+      _musicSourcePath = null;
     });
     await _save();
+    await _syncAudio(playing: _isPlaying);
     _snack('Music added.');
   }
 
-  // ---- export ---------------------------------------------------------------
+  Future<void> _toggleVoiceoverRecord() async {
+    if (_recording) {
+      final path = await _recorder.stop();
+      setState(() => _recording = false);
+      if (path != null && path.isNotEmpty) {
+        _pushUndo();
+        setState(() {
+          project.voiceoverPath = path;
+          _voiceoverSourcePath = null;
+        });
+        await _save();
+        _snack('Voiceover recorded.');
+      }
+      return;
+    }
+    final mic = await Permission.microphone.request();
+    if (!mic.isGranted) {
+      _snack('Microphone permission is needed to record a voiceover.');
+      return;
+    }
+    if (!await _recorder.hasPermission()) {
+      _snack('Microphone is not available.');
+      return;
+    }
+    final docs = await getApplicationDocumentsDirectory();
+    final out = p.join(
+      docs.path,
+      'voiceover_${DateTime.now().millisecondsSinceEpoch}.m4a',
+    );
+    try {
+      await _recorder.start(const RecordConfig(), path: out);
+      setState(() => _recording = true);
+    } catch (_) {
+      _snack('Could not start recording.');
+    }
+  }
+
+  /// Detach the selected clip's audio onto its own audio track and mute
+  /// the clip, so the audio can be moved/trimmed independently.
+  Future<void> _detachAudio(VideoClip clip) async {
+    final temp = await getTemporaryDirectory();
+    final out = p.join(
+      temp.path,
+      'detached_${DateTime.now().millisecondsSinceEpoch}.m4a',
+    );
+    _snack('Extracting audio…');
+    final ok = await FfmpegService.extractAudio(clip.path, out);
+    if (!ok || !File(out).existsSync()) {
+      _snack('Could not extract audio from this clip.');
+      return;
+    }
+    _pushUndo();
+    setState(() {
+      project.audioTracks.add(AudioTrack(
+        path: out,
+        startMs: _clipStartMs(_selectedClip).round(),
+        volume: 1.0,
+        trimStartMs: clip.trimStartMs,
+        trimEndMs: clip.trimEndMs,
+      ));
+      clip.muted = true;
+    });
+    await _controller?.setVolume(0);
+    await _save();
+    await _syncAudio(playing: _isPlaying);
+    _snack('Audio detached — clip muted, audio is now its own track.');
+  }
+
+  // ---- export (P0-4, P0-5, P0-14) -------------------------------------------
 
   Future<void> _showExportSheet() async {
     if (project.clips.isEmpty) {
@@ -326,9 +723,15 @@ class _EditorScreenState extends State<EditorScreen> {
       return;
     }
     var resolution = project.exportHeight;
+    var fps = project.exportFps;
+    var bitrateKbps = project.exportBitrateKbps;
     var progress = 0.0;
     var done = false;
     var failed = '';
+    var failedDetails = '';
+    var exportedPath = '';
+    var galleryFailed = false;
+    var cancelling = false;
     StateSetter? dialogSetState;
 
     await showModalBottomSheet<void>(
@@ -342,6 +745,7 @@ class _EditorScreenState extends State<EditorScreen> {
         return StatefulBuilder(
           builder: (context, setState) {
             dialogSetState = setState;
+            final busy = _exporting || VideoExporter.isExporting;
             return Padding(
               padding: EdgeInsets.only(
                 left: 20,
@@ -363,25 +767,61 @@ class _EditorScreenState extends State<EditorScreen> {
                     ),
                   ),
                   const SizedBox(height: 14),
+                  const Text('Resolution', style: TextStyle(fontSize: 13)),
+                  const SizedBox(height: 6),
                   Row(
                     children: [
-                      OptionChip(
-                        label: '720p',
-                        selected: resolution == 720,
-                        onTap: () =>
-                            setState(() => resolution = 720),
-                      ),
-                      const SizedBox(width: 10),
-                      OptionChip(
-                        label: '1080p',
-                        selected: resolution == 1080,
-                        onTap: () =>
-                            setState(() => resolution = 1080),
-                      ),
+                      for (final res in <int>[720, 1080, 2160])
+                        Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: OptionChip(
+                            label: res == 2160 ? '4K' : '${res}p',
+                            selected: resolution == res,
+                            onTap: () => setState(() => resolution = res),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  const Text('Frame rate', style: TextStyle(fontSize: 13)),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      for (final f in <int>[24, 30, 60])
+                        Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: OptionChip(
+                            label: '$f fps',
+                            selected: fps == f,
+                            onTap: () => setState(() => fps = f),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  const Text('Bitrate', style: TextStyle(fontSize: 13)),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      for (final (label, kbps) in <(String, int)>[
+                        ('Auto', 0),
+                        ('Low', 4000),
+                        ('Medium', 8000),
+                        ('High', 16000),
+                      ])
+                        Padding(
+                          padding: const EdgeInsets.only(right: 10),
+                          child: OptionChip(
+                            label: label,
+                            selected: bitrateKbps == kbps,
+                            onTap: () =>
+                                setState(() => bitrateKbps = kbps),
+                          ),
+                        ),
                     ],
                   ),
                   const SizedBox(height: 16),
-                  if (_exporting) ...[
+                  if (busy) ...[
                     LinearProgressIndicator(
                       value: done ? 1 : (progress == 0 ? null : progress),
                       backgroundColor: EdivisonTheme.track,
@@ -391,11 +831,48 @@ class _EditorScreenState extends State<EditorScreen> {
                     Text(
                       done
                           ? 'Saved to Gallery ✓'
-                          : 'Exporting… ${(progress * 100).round()}%',
+                          : cancelling
+                              ? 'Cancelling…'
+                              : 'Exporting… ${(progress * 100).round()}%',
                       style: const TextStyle(fontSize: 13),
                     ),
                   ],
+                  if (galleryFailed && exportedPath.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Exported, but the Gallery save failed. The file is '
+                      'still on your phone:',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                    const SizedBox(height: 4),
+                    SelectableText(
+                      exportedPath,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: EdivisonTheme.textMuted,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        try {
+                          await Gal.putVideo(exportedPath);
+                          dialogSetState?.call(() {
+                            galleryFailed = false;
+                            done = true;
+                          });
+                        } catch (_) {
+                          if (mounted) {
+                            _snack('Gallery save failed again.');
+                          }
+                        }
+                      },
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: const Text('Retry Gallery save'),
+                    ),
+                  ],
                   if (failed.isNotEmpty) ...[
+                    const SizedBox(height: 8),
                     Text(
                       failed,
                       style: const TextStyle(
@@ -403,68 +880,123 @@ class _EditorScreenState extends State<EditorScreen> {
                         fontSize: 13,
                       ),
                     ),
+                    if (failedDetails.isNotEmpty)
+                      ExpansionTile(
+                        title: const Text(
+                          'Details',
+                          style: TextStyle(fontSize: 13),
+                        ),
+                        children: [
+                          Container(
+                            height: 160,
+                            padding: const EdgeInsets.all(8),
+                            decoration: BoxDecoration(
+                              color: EdivisonTheme.track,
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: SingleChildScrollView(
+                              child: SelectableText(
+                                failedDetails,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontFamily: 'monospace',
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
                   ],
                   const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton.icon(
-                      onPressed: _exporting
-                          ? null
-                          : () async {
-                              project.exportHeight = resolution;
-                              await _save();
-                              setState(() {
-                                _exporting = true;
-                                progress = 0;
-                                failed = '';
-                              });
-                              if (mounted) {
-                                setState(() => _exporting = true);
-                              }
-                              try {
-                                final file =
-                                    await VideoExporter.export(
-                                  project,
-                                  onProgress: (p) {
-                                    progress = p;
-                                    dialogSetState?.call(() {});
-                                  },
-                                  onWarning: (w) {
-                                    if (mounted) _snack(w);
-                                  },
-                                );
-                                try {
-                                  await Gal.putVideo(file.path);
-                                } catch (_) {
-                                  // Gallery save failed — the file still
-                                  // exists in the app's temp folder.
+                  Row(
+                    children: [
+                      Expanded(
+                        child: ElevatedButton.icon(
+                          onPressed: busy
+                              ? null
+                              : () async {
+                                  project.exportHeight = resolution;
+                                  project.exportFps = fps;
+                                  project.exportBitrateKbps = bitrateKbps;
+                                  await _save();
+                                  setState(() {
+                                    progress = 0;
+                                    failed = '';
+                                    failedDetails = '';
+                                    galleryFailed = false;
+                                    exportedPath = '';
+                                    done = false;
+                                  });
                                   if (mounted) {
-                                    _snack(
-                                      'Exported, but could not save to '
-                                      'Gallery. File: ${file.path}',
-                                    );
+                                    setState(() => _exporting = true);
                                   }
-                                }
-                                dialogSetState?.call(() {
-                                  done = true;
-                                });
-                              } on ExportException catch (e) {
-                                dialogSetState?.call(() {
-                                  failed = e.message;
-                                });
-                              } catch (e) {
-                                dialogSetState?.call(() {
-                                  failed = 'Export failed: $e';
-                                });
-                              } finally {
-                                if (mounted) {
-                                  setState(() => _exporting = false);
-                                }
-                              }
-                            },
-                      icon: const Icon(Icons.ios_share),
-                      label: Text(_exporting ? 'Exporting…' : 'Export'),
-                    ),
+                                  await ExportForeground.start(
+                                    title: 'Exporting ${project.name}',
+                                  );
+                                  await WakelockPlus.enable();
+                                  try {
+                                    final file =
+                                        await VideoExporter.export(
+                                      project,
+                                      onProgress: (p) {
+                                        progress = p;
+                                        dialogSetState?.call(() {});
+                                        ExportForeground.updateProgress(p);
+                                      },
+                                      onWarning: (w) {
+                                        if (mounted) _snack(w);
+                                      },
+                                    );
+                                    exportedPath = file.path;
+                                    // P0-4: only claim success when the
+                                    // Gallery save actually succeeds.
+                                    try {
+                                      await Gal.putVideo(file.path);
+                                      dialogSetState?.call(() {
+                                        done = true;
+                                      });
+                                    } catch (_) {
+                                      dialogSetState?.call(() {
+                                        galleryFailed = true;
+                                      });
+                                    }
+                                  } on ExportException catch (e) {
+                                    dialogSetState?.call(() {
+                                      failed = e.message;
+                                      failedDetails = e.details;
+                                    });
+                                  } catch (e) {
+                                    dialogSetState?.call(() {
+                                      failed = 'Export failed: $e';
+                                    });
+                                  } finally {
+                                    await ExportForeground.stop();
+                                    await WakelockPlus.disable();
+                                    if (mounted) {
+                                      setState(() => _exporting = false);
+                                    }
+                                  }
+                                },
+                          icon: const Icon(Icons.ios_share),
+                          label: Text(busy ? 'Exporting…' : 'Export'),
+                        ),
+                      ),
+                      if (busy) ...[
+                        const SizedBox(width: 10),
+                        OutlinedButton.icon(
+                          onPressed: cancelling
+                              ? null
+                              : () {
+                                  VideoExporter.cancelExport();
+                                  dialogSetState?.call(() {
+                                    cancelling = true;
+                                  });
+                                },
+                          icon: const Icon(Icons.cancel_outlined, size: 18),
+                          label: const Text('Cancel'),
+                        ),
+                      ],
+                    ],
                   ),
                 ],
               ),
@@ -473,7 +1005,9 @@ class _EditorScreenState extends State<EditorScreen> {
         );
       },
     );
-    if (mounted) setState(() => _exporting = false);
+    // NOTE: intentionally no `_exporting = false` here — closing the sheet
+    // must not clear the in-flight guard (P0-5); only the export task's
+    // finally block clears it.
   }
 
   // ---- UI ------------------------------------------------------------------
@@ -483,6 +1017,21 @@ class _EditorScreenState extends State<EditorScreen> {
     final m = total ~/ 60;
     final s = total % 60;
     return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
+
+  double _previewAspect() {
+    switch (project.canvas) {
+      case '9:16':
+        return 9 / 16;
+      case '16:9':
+        return 16 / 9;
+      case '1:1':
+        return 1;
+      case '4:3':
+        return 4 / 3;
+      default:
+        return _controller?.value.aspectRatio ?? 16 / 9;
+    }
   }
 
   @override
@@ -539,6 +1088,16 @@ class _EditorScreenState extends State<EditorScreen> {
         ),
         actions: [
           IconButton(
+            icon: const Icon(Icons.undo),
+            tooltip: 'Undo',
+            onPressed: _undoStack.canUndo ? _doUndo : null,
+          ),
+          IconButton(
+            icon: const Icon(Icons.redo),
+            tooltip: 'Redo',
+            onPressed: _undoStack.canRedo ? _doRedo : null,
+          ),
+          IconButton(
             icon: const Icon(Icons.ios_share),
             tooltip: 'Export',
             onPressed: _showExportSheet,
@@ -557,7 +1116,6 @@ class _EditorScreenState extends State<EditorScreen> {
                   selectedClip: _selectedClip,
                   onSelectClip: (i) async {
                     await _loadClip(i);
-                    _refreshWaveform();
                     if (mounted) {
                       setState(() {
                         _playheadMs = _clipStartMs(i);
@@ -567,7 +1125,16 @@ class _EditorScreenState extends State<EditorScreen> {
                   onAddClip: _addClip,
                   onSeek: _seekToGlobal,
                   playheadMs: _playheadMs,
-                  waveformPath: _waveformPath,
+                  waveformPaths: _waveformPaths,
+                  filmstrips: _filmstrips,
+                  onTrimClip: _onTrimClip,
+                  onTrimEnd: () async {
+                    await _save();
+                    await _seekToGlobal(
+                      _clipStartMs(_selectedClip),
+                    );
+                  },
+                  onReorderClip: _onReorderClip,
                   zoom: _zoom,
                 ),
                 const SizedBox(height: 6),
@@ -617,161 +1184,174 @@ class _EditorScreenState extends State<EditorScreen> {
       padding: const EdgeInsets.symmetric(horizontal: 16),
       child: LayoutBuilder(
         builder: (context, constraints) {
-          final previewWidth = constraints.maxWidth;
-          final previewHeight = previewWidth * 9 / 16;
+          final aspect = _previewAspect();
+          var previewWidth = constraints.maxWidth;
+          var previewHeight = previewWidth / aspect;
+          if (previewHeight > 420) {
+            previewHeight = 420;
+            previewWidth = previewHeight * aspect;
+          }
           final scale = previewHeight / 1080.0;
-          return SizedBox(
-            width: previewWidth,
-            height: previewHeight,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(16),
-              child: Container(
-                color: Colors.black,
-                child: Stack(
-                  children: [
-                    if (controller != null &&
-                        controller.value.isInitialized)
-                      Positioned.fill(
-                        child: ColorFiltered(
-                          colorFilter: ColorFilter.matrix(
-                            filter.previewMatrix,
-                          ),
-                          child: AspectRatio(
-                            aspectRatio: controller.value.aspectRatio,
-                            child: VideoPlayer(controller),
-                          ),
-                        ),
-                      )
-                    else
-                      const Center(
-                        child: CircularProgressIndicator(
-                          color: EdivisonTheme.accent,
-                        ),
-                      ),
-                    if (_overlaysVisible) ...[
-                      ..._textOverlays(previewWidth, previewHeight, scale),
-                      ..._stickerOverlays(previewWidth, previewHeight, scale),
-                    ],
-                    // "Previewing" pill, like the VN mockup.
-                    Positioned(
-                      top: 10,
-                      right: 10,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 5,
-                        ),
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.85),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                        child: const Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(
-                              Icons.play_arrow,
-                              size: 14,
-                              color: EdivisonTheme.accentDark,
+          return Center(
+            child: SizedBox(
+              width: previewWidth,
+              height: previewHeight,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(16),
+                child: Container(
+                  color: Colors.black,
+                  child: Stack(
+                    children: [
+                      if (controller != null &&
+                          controller.value.isInitialized)
+                        Positioned.fill(
+                          child: ColorFiltered(
+                            colorFilter: ColorFilter.matrix(
+                              filter.previewMatrix,
                             ),
-                            SizedBox(width: 3),
-                            Text(
-                              'Previewing',
-                              style: TextStyle(
-                                fontSize: 12,
+                            child: AspectRatio(
+                              aspectRatio: controller.value.aspectRatio,
+                              child: VideoPlayer(controller),
+                            ),
+                          ),
+                        )
+                      else if (_clipLoadFailed)
+                        _clipErrorState()
+                      else
+                        const Center(
+                          child: CircularProgressIndicator(
+                            color: EdivisonTheme.accent,
+                          ),
+                        ),
+                      if (_overlaysVisible) ...[
+                        ..._textOverlays(previewWidth, previewHeight, scale),
+                        ..._stickerOverlays(previewWidth, previewHeight, scale),
+                      ],
+                      Positioned(
+                        top: 10,
+                        right: 10,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
+                          ),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.85),
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.play_arrow,
+                                size: 14,
                                 color: EdivisonTheme.accentDark,
-                                fontWeight: FontWeight.w600,
                               ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    // Bottom control bar.
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 6,
-                        ),
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(
-                            begin: Alignment.topCenter,
-                            end: Alignment.bottomCenter,
-                            colors: [
-                              Colors.black.withValues(alpha: 0),
-                              Colors.black.withValues(alpha: 0.65),
+                              SizedBox(width: 3),
+                              Text(
+                                'Previewing',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: EdivisonTheme.accentDark,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
                             ],
                           ),
                         ),
-                        child: Row(
-                          children: [
-                            IconButton(
-                              icon: Icon(
-                                _isPlaying
-                                    ? Icons.pause
-                                    : Icons.play_arrow,
-                                color: Colors.white,
-                              ),
-                              onPressed: _togglePlay,
+                      ),
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topCenter,
+                              end: Alignment.bottomCenter,
+                              colors: [
+                                Colors.black.withValues(alpha: 0),
+                                Colors.black.withValues(alpha: 0.65),
+                              ],
                             ),
-                            Text(
-                              '${_fmt(_playheadMs)} / ${_fmt(project.totalMs)}',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 12,
+                          ),
+                          child: Row(
+                            children: [
+                              IconButton(
+                                icon: Icon(
+                                  _isPlaying
+                                      ? Icons.pause
+                                      : Icons.play_arrow,
+                                  color: Colors.white,
+                                ),
+                                onPressed: _togglePlay,
                               ),
-                            ),
-                            const Spacer(),
-                            IconButton(
-                              icon: Icon(
-                                _muted
-                                    ? Icons.volume_off
-                                    : Icons.volume_up,
-                                color: Colors.white,
-                                size: 20,
+                              Text(
+                                '${_fmt(_playheadMs)} / ${_fmt(project.totalMs)}',
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 12,
+                                ),
                               ),
-                              onPressed: () async {
-                                setState(() => _muted = !_muted);
-                                await _controller
-                                    ?.setVolume(_muted ? 0 : 1);
-                              },
-                            ),
-                            IconButton(
-                              icon: const Icon(
-                                Icons.fullscreen,
-                                color: Colors.white,
-                                size: 20,
+                              const Spacer(),
+                              IconButton(
+                                icon: Icon(
+                                  _muted
+                                      ? Icons.volume_off
+                                      : Icons.volume_up,
+                                  color: Colors.white,
+                                  size: 20,
+                                ),
+                                onPressed: () async {
+                                  setState(() => _muted = !_muted);
+                                  final clip =
+                                      project.clips[_selectedClip];
+                                  await _controller?.setVolume(
+                                    _muted
+                                        ? 0
+                                        : (clip.muted ? 0 : clip.volume),
+                                  );
+                                },
                               ),
-                              onPressed: () {
-                                final clip =
-                                    project.clips[_selectedClip];
-                                final local = (_controller
-                                            ?.value
-                                            .position
-                                            .inMilliseconds ??
-                                        clip.trimStartMs)
-                                    .clamp(
-                                      clip.trimStartMs,
-                                      clip.trimEndMs,
-                                    );
-                                Navigator.of(context).push(
-                                  MaterialPageRoute(
-                                    builder: (_) => FullscreenPlayer(
-                                      path: clip.path,
-                                      startMs: local,
+                              IconButton(
+                                icon: const Icon(
+                                  Icons.fullscreen,
+                                  color: Colors.white,
+                                  size: 20,
+                                ),
+                                onPressed: () {
+                                  final clip =
+                                      project.clips[_selectedClip];
+                                  final local = (_controller
+                                              ?.value
+                                              .position
+                                              .inMilliseconds ??
+                                          clip.trimStartMs)
+                                      .clamp(
+                                        clip.trimStartMs,
+                                        clip.trimEndMs,
+                                      );
+                                  Navigator.of(context).push(
+                                    MaterialPageRoute(
+                                      builder: (_) => FullscreenPlayer(
+                                        path: clip.path,
+                                        startMs: local,
+                                        trimEndMs: clip.trimEndMs,
+                                      ),
                                     ),
-                                  ),
-                                );
-                              },
-                            ),
-                          ],
+                                  );
+                                },
+                              ),
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -780,6 +1360,187 @@ class _EditorScreenState extends State<EditorScreen> {
       ),
     );
   }
+
+  Widget _clipErrorState() {
+    return Center(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.broken_image_outlined,
+              color: Colors.white70, size: 40),
+          const SizedBox(height: 8),
+          const Text(
+            'Could not open this video.',
+            style: TextStyle(color: Colors.white),
+          ),
+          const SizedBox(height: 10),
+          ElevatedButton(
+            onPressed: () => _loadClip(_selectedClip),
+            child: const Text('Retry'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ---- keyframes -------------------------------------------------------------
+
+  /// Interpolated [x, y, scale, opacity] for an overlay at the playhead,
+  /// from its keyframes. Falls back to the overlay's base values when there
+  /// are no keyframes (or a keyframe leaves a field null).
+  /// Keyframe times are offsets from the overlay's [startMs] (same basis
+  /// the export uses), so the playhead is converted to local time first.
+  List<double> _interpKeyframes(
+    List<Keyframe> keyframes,
+    double baseX,
+    double baseY,
+    double baseScale,
+    int startMs,
+  ) {
+    if (keyframes.isEmpty) return <double>[baseX, baseY, baseScale, 1.0];
+    final localMs = _playheadMs - startMs;
+    final sorted = List<Keyframe>.of(keyframes)
+      ..sort((a, b) => a.timeMs.compareTo(b.timeMs));
+    Keyframe? before;
+    Keyframe? after;
+    for (final kf in sorted) {
+      if (kf.timeMs <= localMs) {
+        before = kf;
+      } else {
+        after = kf;
+        break;
+      }
+    }
+    if (before == null) {
+      final f = sorted.first;
+      return <double>[
+        f.x ?? baseX,
+        f.y ?? baseY,
+        f.scale ?? baseScale,
+        f.opacity ?? 1.0,
+      ];
+    }
+    if (after == null) {
+      return <double>[
+        before.x ?? baseX,
+        before.y ?? baseY,
+        before.scale ?? baseScale,
+        before.opacity ?? 1.0,
+      ];
+    }
+    final t = ((localMs - before.timeMs) / (after.timeMs - before.timeMs))
+        .clamp(0.0, 1.0);
+    double lerp(double? a, double? b, double base) {
+      final start = a ?? base;
+      final end = b ?? a ?? base;
+      return start + (end - start) * t;
+    }
+
+    return <double>[
+      lerp(before.x, after.x, baseX),
+      lerp(before.y, after.y, baseY),
+      lerp(before.scale, after.scale, baseScale),
+      lerp(before.opacity, after.opacity, 1.0),
+    ];
+  }
+
+  void _addKeyframeForText(TextOverlay item) {
+    _pushUndo();
+    setState(() {
+      item.keyframes.add(Keyframe(
+        timeMs: math.max(0, (_playheadMs - item.startMs).round()),
+        x: item.x,
+        y: item.y,
+        scale: item.fontSize / 48,
+        opacity: 1.0,
+      ));
+      _activeKfText = item.keyframes.length - 1;
+    });
+    _save();
+  }
+
+  void _addKeyframeForSticker(StickerItem item) {
+    _pushUndo();
+    setState(() {
+      item.keyframes.add(Keyframe(
+        timeMs: math.max(0, (_playheadMs - item.startMs).round()),
+        x: item.x,
+        y: item.y,
+        scale: item.size / 120,
+        opacity: 1.0,
+      ));
+      _activeKfSticker = item.keyframes.length - 1;
+    });
+    _save();
+  }
+
+  Widget _keyframeSection({
+    required List<Keyframe> keyframes,
+    required int? active,
+    required ValueChanged<int?> onActive,
+    required VoidCallback onAdd,
+    required VoidCallback onDelete,
+    int startMs = 0,
+  }) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Text(
+              'Keyframes',
+              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+            const Spacer(),
+            OutlinedButton.icon(
+              onPressed: onAdd,
+              icon: const Icon(Icons.add, size: 16),
+              label: const Text('Add keyframe'),
+            ),
+          ],
+        ),
+        const Text(
+          'Adds a keyframe at the playhead with the current position. '
+          'Drag the overlay while a keyframe is selected to move it.',
+          style: TextStyle(color: EdivisonTheme.textMuted, fontSize: 12),
+        ),
+        if (keyframes.isEmpty)
+          const Padding(
+            padding: EdgeInsets.only(top: 6),
+            child: Text(
+              'No keyframes yet.',
+              style: TextStyle(color: EdivisonTheme.textMuted, fontSize: 12),
+            ),
+          )
+        else ...[
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (var i = 0; i < keyframes.length; i++)
+                OptionChip(
+                  label: _fmt((startMs + keyframes[i].timeMs).toDouble()),
+                  selected: active == i,
+                  onTap: () => onActive(active == i ? null : i),
+                ),
+            ],
+          ),
+          if (active != null && active < keyframes.length)
+            Padding(
+              padding: const EdgeInsets.only(top: 6),
+              child: OutlinedButton.icon(
+                onPressed: onDelete,
+                icon: const Icon(Icons.delete_outline, size: 16),
+                label: const Text('Delete selected keyframe'),
+              ),
+            ),
+        ],
+      ],
+    );
+  }
+
+  // ---- overlays (P0-6: centre anchor) ---------------------------------------
 
   List<Widget> _textOverlays(
       double width, double height, double scale) {
@@ -790,47 +1551,115 @@ class _EditorScreenState extends State<EditorScreen> {
           (item.endMs <= 0 || _playheadMs <= item.endMs);
       if (!visible) continue;
       final selected = _selectedText == i;
+      final eff = _interpKeyframes(
+        item.keyframes,
+        item.x,
+        item.y,
+        item.fontSize / 48,
+        item.startMs,
+      );
+      final elapsed = _playheadMs - item.startMs;
+      var opacity = eff[3];
+      var dx = 0.0;
+      var dy = 0.0;
+      var animScale = 1.0;
+      var shownText = item.text;
+      switch (item.animation) {
+        case 'fade':
+          opacity *= (elapsed / 300).clamp(0.0, 1.0);
+          break;
+        case 'slideUp':
+          dy = (1 - (elapsed / 300).clamp(0.0, 1.0)) * 24;
+          opacity *= (elapsed / 300).clamp(0.0, 1.0);
+          break;
+        case 'slideLeft':
+          dx = (1 - (elapsed / 300).clamp(0.0, 1.0)) * 40;
+          opacity *= (elapsed / 300).clamp(0.0, 1.0);
+          break;
+        case 'pop':
+          animScale = elapsed < 200 ? 0.6 + 0.4 * (elapsed / 200) : 1.0;
+          break;
+        case 'typewriter':
+          final chars =
+              (item.text.length * (elapsed / 900)).clamp(0, item.text.length);
+          shownText = item.text.substring(0, chars.round());
+          break;
+        default:
+          break;
+      }
+      final fontSize = math.max(12.0, item.fontSize * eff[2] * scale * animScale);
       widgets.add(
+        // Centre anchor: x/y are the CENTRE of the overlay as a fraction
+        // of the frame (same anchor the export uses).
         Positioned(
-          left: item.x * width - 60,
-          top: item.y * height - 16,
-          child: GestureDetector(
-            onTap: () => setState(() {
-              _selectedText = i;
-              _selectedSticker = null;
-              _activeTool = EditorTool.text;
-            }),
-            onPanUpdate: (d) {
-              setState(() {
-                item.x = (item.x + d.delta.dx / width).clamp(0.0, 1.0);
-                item.y = (item.y + d.delta.dy / height).clamp(0.0, 1.0);
-              });
-            },
-            onPanEnd: (_) => _save(),
-            child: Container(
-              padding: const EdgeInsets.symmetric(
-                horizontal: 8,
-                vertical: 4,
-              ),
-              decoration: BoxDecoration(
-                border: selected
-                    ? Border.all(color: EdivisonTheme.accent, width: 1.5)
-                    : null,
-                borderRadius: BorderRadius.circular(6),
-              ),
-              child: Text(
-                item.text,
-                style: TextStyle(
-                  color: Color(item.color),
-                  fontSize: math.max(12.0, item.fontSize * scale),
-                  fontWeight: FontWeight.w700,
-                  shadows: const [
-                    Shadow(
-                      color: Colors.black54,
-                      blurRadius: 4,
-                      offset: Offset(1, 1),
+          left: eff[0] * width,
+          top: eff[1] * height,
+          child: FractionalTranslation(
+            translation: const Offset(-0.5, -0.5),
+            child: Transform.translate(
+              offset: Offset(dx, dy),
+              child: Opacity(
+                opacity: opacity.clamp(0.0, 1.0),
+                child: GestureDetector(
+                  onTap: () => setState(() {
+                    _selectedText = i;
+                    _selectedSticker = null;
+                    _activeKfText = null;
+                    _activeTool = EditorTool.text;
+                  }),
+                  onPanUpdate: (d) {
+                    setState(() {
+                      final kfIndex = _activeKfText;
+                      if (kfIndex != null &&
+                          kfIndex < item.keyframes.length) {
+                        final kf = item.keyframes[kfIndex];
+                        item.keyframes[kfIndex] = Keyframe(
+                          timeMs: kf.timeMs,
+                          x: ((kf.x ?? item.x) + d.delta.dx / width)
+                              .clamp(0.0, 1.0),
+                          y: ((kf.y ?? item.y) + d.delta.dy / height)
+                              .clamp(0.0, 1.0),
+                          scale: kf.scale,
+                          opacity: kf.opacity,
+                        );
+                      } else {
+                        item.x = (item.x + d.delta.dx / width)
+                            .clamp(0.0, 1.0);
+                        item.y = (item.y + d.delta.dy / height)
+                            .clamp(0.0, 1.0);
+                      }
+                    });
+                  },
+                  onPanEnd: (_) => _save(),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
                     ),
-                  ],
+                    decoration: BoxDecoration(
+                      border: selected
+                          ? Border.all(
+                              color: EdivisonTheme.accent, width: 1.5)
+                          : null,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      shownText,
+                      style: TextStyle(
+                        color: Color(item.color),
+                        fontFamily: item.fontFamily,
+                        fontSize: fontSize,
+                        fontWeight: FontWeight.w700,
+                        shadows: const [
+                          Shadow(
+                            color: Colors.black54,
+                            blurRadius: 4,
+                            offset: Offset(1, 1),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
                 ),
               ),
             ),
@@ -850,33 +1679,65 @@ class _EditorScreenState extends State<EditorScreen> {
           (item.endMs <= 0 || _playheadMs <= item.endMs);
       if (!visible) continue;
       final selected = _selectedSticker == i;
+      final eff = _interpKeyframes(
+        item.keyframes,
+        item.x,
+        item.y,
+        item.size / 120,
+        item.startMs,
+      );
       widgets.add(
         Positioned(
-          left: item.x * width - 30 * scale * 2,
-          top: item.y * height - 30 * scale * 2,
-          child: GestureDetector(
-            onTap: () => setState(() {
-              _selectedSticker = i;
-              _selectedText = null;
-              _activeTool = EditorTool.sticker;
-            }),
-            onPanUpdate: (d) {
-              setState(() {
-                item.x = (item.x + d.delta.dx / width).clamp(0.0, 1.0);
-                item.y = (item.y + d.delta.dy / height).clamp(0.0, 1.0);
-              });
-            },
-            onPanEnd: (_) => _save(),
-            child: Container(
-              decoration: BoxDecoration(
-                border: selected
-                    ? Border.all(color: EdivisonTheme.accent, width: 1.5)
-                    : null,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Text(
-                item.emoji,
-                style: TextStyle(fontSize: item.size * scale),
+          left: eff[0] * width,
+          top: eff[1] * height,
+          child: FractionalTranslation(
+            translation: const Offset(-0.5, -0.5),
+            child: Opacity(
+              opacity: eff[3].clamp(0.0, 1.0),
+              child: GestureDetector(
+                onTap: () => setState(() {
+                  _selectedSticker = i;
+                  _selectedText = null;
+                  _activeKfSticker = null;
+                  _activeTool = EditorTool.sticker;
+                }),
+                onPanUpdate: (d) {
+                  setState(() {
+                    final kfIndex = _activeKfSticker;
+                    if (kfIndex != null &&
+                        kfIndex < item.keyframes.length) {
+                      final kf = item.keyframes[kfIndex];
+                      item.keyframes[kfIndex] = Keyframe(
+                        timeMs: kf.timeMs,
+                        x: ((kf.x ?? item.x) + d.delta.dx / width)
+                            .clamp(0.0, 1.0),
+                        y: ((kf.y ?? item.y) + d.delta.dy / height)
+                            .clamp(0.0, 1.0),
+                        scale: kf.scale,
+                        opacity: kf.opacity,
+                      );
+                    } else {
+                      item.x = (item.x + d.delta.dx / width)
+                          .clamp(0.0, 1.0);
+                      item.y = (item.y + d.delta.dy / height)
+                          .clamp(0.0, 1.0);
+                    }
+                  });
+                },
+                onPanEnd: (_) => _save(),
+                child: Container(
+                  decoration: BoxDecoration(
+                    border: selected
+                        ? Border.all(
+                            color: EdivisonTheme.accent, width: 1.5)
+                        : null,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    item.emoji,
+                    style: TextStyle(fontSize: item.size * eff[2] * scale),
+                  ),
+                ),
               ),
             ),
           ),
@@ -929,6 +1790,7 @@ class _EditorScreenState extends State<EditorScreen> {
       (EditorTool.speed, Icons.speed, 'Speed'),
       (EditorTool.sticker, Icons.emoji_emotions_outlined, 'Sticker'),
       (EditorTool.fx, Icons.blur_on, 'FX'),
+      (EditorTool.canvas, Icons.crop_original, 'Canvas'),
     ];
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1044,6 +1906,112 @@ class _EditorScreenState extends State<EditorScreen> {
                 ),
               ],
             ),
+            const SizedBox(height: 14),
+            const PanelTitle('Clip audio'),
+            PanelSlider(
+              label: 'Volume',
+              value: clip.volume,
+              min: 0,
+              max: 1,
+              onChanged: (v) => setState(() {
+                clip.volume = v;
+                _controller?.setVolume(
+                  _muted ? 0 : (clip.muted ? 0 : v),
+                );
+              }),
+              onChangeEnd: (_) => _save(),
+            ),
+            SwitchListTile(
+              title: const Text('Mute clip', style: TextStyle(fontSize: 13)),
+              value: clip.muted,
+              contentPadding: EdgeInsets.zero,
+              onChanged: (v) async {
+                _pushUndo();
+                setState(() => clip.muted = v);
+                await _controller?.setVolume(
+                  _muted ? 0 : (v ? 0 : clip.volume),
+                );
+                await _save();
+              },
+            ),
+            PanelSlider(
+              label: 'Fade in',
+              value: clip.fadeInMs.toDouble(),
+              min: 0,
+              max: 2000,
+              valueLabel: '${(clip.fadeInMs / 1000).toStringAsFixed(1)}s',
+              onChanged: (v) =>
+                  setState(() => clip.fadeInMs = v.round()),
+              onChangeEnd: (_) => _save(),
+            ),
+            PanelSlider(
+              label: 'Fade out',
+              value: clip.fadeOutMs.toDouble(),
+              min: 0,
+              max: 2000,
+              valueLabel: '${(clip.fadeOutMs / 1000).toStringAsFixed(1)}s',
+              onChanged: (v) =>
+                  setState(() => clip.fadeOutMs = v.round()),
+              onChangeEnd: (_) => _save(),
+            ),
+            SwitchListTile(
+              title: const Text('Reverse', style: TextStyle(fontSize: 13)),
+              value: clip.reverse,
+              contentPadding: EdgeInsets.zero,
+              onChanged: (v) async {
+                _pushUndo();
+                setState(() => clip.reverse = v);
+                await _save();
+              },
+            ),
+            Row(
+              children: [
+                const Text('Freeze frame', style: TextStyle(fontSize: 13)),
+                const SizedBox(width: 8),
+                for (final (label, ms) in <(String, int)>[
+                  ('Off', 0),
+                  ('0.5s', 500),
+                  ('1s', 1000),
+                  ('2s', 2000),
+                ])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: OptionChip(
+                      label: label,
+                      selected: clip.freezeMs == ms,
+                      onTap: () async {
+                        _pushUndo();
+                        setState(() => clip.freezeMs = ms);
+                        await _save();
+                      },
+                    ),
+                  ),
+              ],
+            ),
+            SwitchListTile(
+              title: const Text('Chroma key (green screen)',
+                  style: TextStyle(fontSize: 13)),
+              subtitle: const Text(
+                'Removes the green background at export.',
+                style: TextStyle(
+                  color: EdivisonTheme.textMuted,
+                  fontSize: 12,
+                ),
+              ),
+              value: clip.chromaKey,
+              contentPadding: EdgeInsets.zero,
+              onChanged: (v) async {
+                _pushUndo();
+                setState(() => clip.chromaKey = v);
+                await _save();
+              },
+            ),
+            const SizedBox(height: 6),
+            OutlinedButton.icon(
+              onPressed: () => _detachAudio(clip),
+              icon: const Icon(Icons.audio_file_outlined, size: 18),
+              label: const Text('Detach audio'),
+            ),
           ],
         );
 
@@ -1061,11 +2029,48 @@ class _EditorScreenState extends State<EditorScreen> {
                     label: preset.name,
                     selected: clip.filterId == preset.id,
                     onTap: () async {
+                      _pushUndo();
                       setState(() => clip.filterId = preset.id);
                       await _save();
                     },
                   ),
               ],
+            ),
+            const SizedBox(height: 12),
+            PanelSlider(
+              label: 'Intensity',
+              value: project.filterIntensity,
+              min: 0,
+              max: 1,
+              valueLabel:
+                  '${(project.filterIntensity * 100).round()}%',
+              onChanged: (v) =>
+                  setState(() => project.filterIntensity = v),
+              onChangeEnd: (_) => _save(),
+            ),
+            PanelSlider(
+              label: 'Brightness',
+              value: project.brightness,
+              min: -1,
+              max: 1,
+              onChanged: (v) => setState(() => project.brightness = v),
+              onChangeEnd: (_) => _save(),
+            ),
+            PanelSlider(
+              label: 'Contrast',
+              value: project.contrast,
+              min: 0,
+              max: 2,
+              onChanged: (v) => setState(() => project.contrast = v),
+              onChangeEnd: (_) => _save(),
+            ),
+            PanelSlider(
+              label: 'Saturation',
+              value: project.saturation,
+              min: 0,
+              max: 2,
+              onChanged: (v) => setState(() => project.saturation = v),
+              onChangeEnd: (_) => _save(),
             ),
             const SizedBox(height: 8),
             const Text(
@@ -1083,82 +2088,10 @@ class _EditorScreenState extends State<EditorScreen> {
         return _textPanel();
 
       case EditorTool.music:
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const PanelTitle('Music'),
-            if (project.musicPath == null)
-              OutlinedButton.icon(
-                onPressed: _pickMusic,
-                icon: const Icon(Icons.music_note),
-                label: const Text('Add music from device'),
-              )
-            else ...[
-              Row(
-                children: [
-                  const Icon(
-                    Icons.music_note,
-                    color: EdivisonTheme.accent,
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      project.musicName ?? 'Song',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                  IconButton(
-                    icon: const Icon(Icons.delete_outline),
-                    onPressed: () async {
-                      setState(() {
-                        project.musicPath = null;
-                        project.musicName = null;
-                      });
-                      await _save();
-                    },
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                'Music volume',
-                style: TextStyle(fontSize: 13),
-              ),
-              Slider(
-                value: project.musicVolume,
-                min: 0,
-                max: 1,
-                onChanged: (v) =>
-                    setState(() => project.musicVolume = v),
-                onChangeEnd: (_) => _save(),
-              ),
-            ],
-          ],
-        );
+        return _musicPanel();
 
       case EditorTool.speed:
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const PanelTitle('Speed — this clip'),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0])
-                  OptionChip(
-                    label: '${speed}x',
-                    selected: clip.speed == speed,
-                    onTap: () async {
-                      setState(() => clip.speed = speed);
-                      await _controller?.setPlaybackSpeed(speed);
-                      await _save();
-                    },
-                  ),
-              ],
-            ),
-          ],
-        );
+        return _speedPanel(clip);
 
       case EditorTool.sticker:
         return _stickerPanel();
@@ -1173,29 +2106,25 @@ class _EditorScreenState extends State<EditorScreen> {
             const SizedBox(height: 8),
             Wrap(
               spacing: 8,
+              runSpacing: 8,
               children: [
-                OptionChip(
-                  label: 'None',
-                  selected:
-                      project.transition == TransitionType.none,
-                  onTap: () async {
-                    setState(
-                      () => project.transition = TransitionType.none,
-                    );
-                    await _save();
-                  },
-                ),
-                OptionChip(
-                  label: 'Fade',
-                  selected:
-                      project.transition == TransitionType.fade,
-                  onTap: () async {
-                    setState(
-                      () => project.transition = TransitionType.fade,
-                    );
-                    await _save();
-                  },
-                ),
+                for (final (type, label) in <(TransitionType, String)>[
+                  (TransitionType.none, 'None'),
+                  (TransitionType.fade, 'Fade'),
+                  (TransitionType.wipeLeft, 'Wipe left'),
+                  (TransitionType.slideLeft, 'Slide left'),
+                  (TransitionType.dissolve, 'Dissolve'),
+                  (TransitionType.circleOpen, 'Circle open'),
+                ])
+                  OptionChip(
+                    label: label,
+                    selected: project.transition == type,
+                    onTap: () async {
+                      _pushUndo();
+                      setState(() => project.transition = type);
+                      await _save();
+                    },
+                  ),
               ],
             ),
             const SizedBox(height: 14),
@@ -1205,23 +2134,135 @@ class _EditorScreenState extends State<EditorScreen> {
             Wrap(
               spacing: 8,
               children: [
+                for (final res in <int>[720, 1080, 2160])
+                  OptionChip(
+                    label: res == 2160 ? '4K' : '${res}p',
+                    selected: project.exportHeight == res,
+                    onTap: () async {
+                      _pushUndo();
+                      setState(() => project.exportHeight = res);
+                      await _save();
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Text('Frame rate', style: TextStyle(fontSize: 13)),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final f in <int>[24, 30, 60])
+                  OptionChip(
+                    label: '$f fps',
+                    selected: project.exportFps == f,
+                    onTap: () async {
+                      _pushUndo();
+                      setState(() => project.exportFps = f);
+                      await _save();
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            const Text('Bitrate', style: TextStyle(fontSize: 13)),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              children: [
+                for (final (label, kbps) in <(String, int)>[
+                  ('Auto', 0),
+                  ('Low', 4000),
+                  ('Medium', 8000),
+                  ('High', 16000),
+                ])
+                  OptionChip(
+                    label: label,
+                    selected: project.exportBitrateKbps == kbps,
+                    onTap: () async {
+                      _pushUndo();
+                      setState(() => project.exportBitrateKbps = kbps);
+                      await _save();
+                    },
+                  ),
+              ],
+            ),
+          ],
+        );
+
+      case EditorTool.canvas:
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const PanelTitle('Canvas'),
+            const Text('Aspect ratio', style: TextStyle(fontSize: 13)),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final (value, label) in <(String, String)>[
+                  ('source', 'Original'),
+                  ('9:16', '9:16'),
+                  ('16:9', '16:9'),
+                  ('1:1', '1:1'),
+                  ('4:3', '4:3'),
+                ])
+                  OptionChip(
+                    label: label,
+                    selected: project.canvas == value,
+                    onTap: () async {
+                      _pushUndo();
+                      setState(() => project.canvas = value);
+                      await _save();
+                    },
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    _pushUndo();
+                    setState(() {
+                      project.rotation = (project.rotation + 90) % 360;
+                    });
+                    await _save();
+                  },
+                  icon: const Icon(Icons.rotate_right, size: 18),
+                  label: Text('Rotate ${project.rotation}°'),
+                ),
+                const SizedBox(width: 10),
                 OptionChip(
-                  label: '720p',
-                  selected: project.exportHeight == 720,
+                  label: 'Flip H',
+                  selected: project.flipH,
                   onTap: () async {
-                    setState(() => project.exportHeight = 720);
+                    _pushUndo();
+                    setState(() => project.flipH = !project.flipH);
                     await _save();
                   },
                 ),
+                const SizedBox(width: 8),
                 OptionChip(
-                  label: '1080p',
-                  selected: project.exportHeight == 1080,
+                  label: 'Flip V',
+                  selected: project.flipV,
                   onTap: () async {
-                    setState(() => project.exportHeight = 1080);
+                    _pushUndo();
+                    setState(() => project.flipV = !project.flipV);
                     await _save();
                   },
                 ),
               ],
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Rotation and flips are applied at export; the preview '
+              'keeps the source orientation.',
+              style: TextStyle(
+                color: EdivisonTheme.textMuted,
+                fontSize: 12,
+              ),
             ),
           ],
         );
@@ -1234,6 +2275,10 @@ class _EditorScreenState extends State<EditorScreen> {
 
   Widget _textPanel() {
     final controller = _newTextController;
+    final selected =
+        _selectedText != null && _selectedText! < project.texts.length
+            ? project.texts[_selectedText!]
+            : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1258,6 +2303,7 @@ class _EditorScreenState extends State<EditorScreen> {
               onPressed: () async {
                 final text = controller.text.trim();
                 if (text.isEmpty) return;
+                _pushUndo();
                 final start = _playheadMs.round();
                 setState(() {
                   project.texts.add(TextOverlay(
@@ -1267,6 +2313,7 @@ class _EditorScreenState extends State<EditorScreen> {
                         .clamp(0, project.totalMs.round()),
                   ));
                   _selectedText = project.texts.length - 1;
+                  _activeKfText = null;
                 });
                 await _save();
                 controller.clear();
@@ -1275,11 +2322,42 @@ class _EditorScreenState extends State<EditorScreen> {
             ),
           ],
         ),
-        if (_selectedText != null &&
-            _selectedText! < project.texts.length) ...[
+        const SizedBox(height: 10),
+        const Text('Templates', style: TextStyle(fontSize: 13)),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          children: [
+            for (final (label, size, color, anim, y) in
+                <(String, double, int, String, double)>[
+                  ('Title', 72, 0xFFFFFFFF, 'pop', 0.5),
+                  ('Subtitle', 36, 0xFFFFFFFF, 'fade', 0.85),
+                  ('Lower third', 40, 0xFFFFFF00, 'slideUp', 0.85),
+                ])
+              OptionChip(
+                label: label,
+                selected: false,
+                onTap: () {
+                  if (selected == null) {
+                    _snack('Add some text first, then pick a template.');
+                    return;
+                  }
+                  _pushUndo();
+                  setState(() {
+                    selected.fontSize = size;
+                    selected.color = color;
+                    selected.animation = anim;
+                    selected.y = y;
+                  });
+                  _save();
+                },
+              ),
+          ],
+        ),
+        if (selected != null) ...[
           const SizedBox(height: 12),
           Text(
-            'Selected: "${project.texts[_selectedText!].text}"',
+            'Selected: "${selected.text}"',
             style: const TextStyle(fontWeight: FontWeight.w600),
           ),
           const Text('Drag it on the preview to move it.',
@@ -1287,35 +2365,133 @@ class _EditorScreenState extends State<EditorScreen> {
                 color: EdivisonTheme.textMuted,
                 fontSize: 12,
               )),
-          Row(
+          const SizedBox(height: 8),
+          const Text('Colour', style: TextStyle(fontSize: 13)),
+          const SizedBox(height: 6),
+          ColorSwatchRow(
+            colors: _textColors,
+            selectedValue: selected.color,
+            onSelect: (value) async {
+              _pushUndo();
+              setState(() => selected.color = value);
+              await _save();
+            },
+          ),
+          const SizedBox(height: 10),
+          const Text('Font', style: TextStyle(fontSize: 13)),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
             children: [
-              const Text('Size', style: TextStyle(fontSize: 13)),
-              Expanded(
-                child: Slider(
-                  value: project.texts[_selectedText!].fontSize,
-                  min: 24,
-                  max: 96,
-                  onChanged: (v) => setState(
-                    () => project.texts[_selectedText!].fontSize = v,
-                  ),
-                  onChangeEnd: (_) => _save(),
+              for (final font in _textFonts)
+                OptionChip(
+                  label: font,
+                  selected: selected.fontFamily == font,
+                  onTap: () async {
+                    _pushUndo();
+                    setState(() => selected.fontFamily = font);
+                    await _save();
+                  },
                 ),
-              ),
-              IconButton(
-                icon: const Icon(Icons.delete_outline),
-                onPressed: () async {
-                  setState(() {
-                    project.texts.removeAt(_selectedText!);
-                    _selectedText = null;
-                  });
-                  await _save();
-                },
-              ),
             ],
+          ),
+          const SizedBox(height: 10),
+          const Text('Animation', style: TextStyle(fontSize: 13)),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final anim in _textAnimations)
+                OptionChip(
+                  label: anim,
+                  selected: selected.animation == anim,
+                  onTap: () async {
+                    _pushUndo();
+                    setState(() => selected.animation = anim);
+                    await _save();
+                  },
+                ),
+            ],
+          ),
+          PanelSlider(
+            label: 'Size',
+            value: selected.fontSize,
+            min: 24,
+            max: 96,
+            valueLabel: selected.fontSize.round().toString(),
+            onChanged: (v) => setState(() => selected.fontSize = v),
+            onChangeEnd: (_) => _save(),
+          ),
+          PanelSlider(
+            label: 'Starts',
+            value: selected.startMs.toDouble().clamp(
+              0,
+              project.totalMs,
+            ),
+            min: 0,
+            max: project.totalMs > 0 ? project.totalMs : 1,
+            valueLabel: _fmt(selected.startMs.toDouble()),
+            onChanged: (v) => setState(() {
+              selected.startMs = v.round();
+              if (selected.endMs <= selected.startMs) {
+                selected.endMs = (selected.startMs + 1000)
+                    .clamp(0, project.totalMs.round());
+              }
+            }),
+            onChangeEnd: (_) => _save(),
+          ),
+          PanelSlider(
+            label: 'Ends',
+            value: selected.endMs.toDouble().clamp(
+              0,
+              project.totalMs,
+            ),
+            min: 0,
+            max: project.totalMs > 0 ? project.totalMs : 1,
+            valueLabel: _fmt(selected.endMs.toDouble()),
+            onChanged: (v) => setState(() {
+              selected.endMs = v.round();
+              if (selected.endMs <= selected.startMs) {
+                selected.startMs = math.max(0, selected.endMs - 1000);
+              }
+            }),
+            onChangeEnd: (_) => _save(),
+          ),
+          const SizedBox(height: 6),
+          _keyframeSection(
+            keyframes: selected.keyframes,
+            active: _activeKfText,
+            onActive: (i) => setState(() => _activeKfText = i),
+            onAdd: () => _addKeyframeForText(selected),
+            startMs: selected.startMs,
+            onDelete: () async {
+              if (_activeKfText == null) return;
+              _pushUndo();
+              setState(() {
+                selected.keyframes.removeAt(_activeKfText!);
+                _activeKfText = null;
+              });
+              await _save();
+            },
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: () async {
+              _pushUndo();
+              setState(() {
+                project.texts.removeAt(_selectedText!);
+                _selectedText = null;
+                _activeKfText = null;
+              });
+              await _save();
+            },
+            icon: const Icon(Icons.delete_outline, size: 18),
+            label: const Text('Delete text'),
           ),
         ],
         if (project.texts.isNotEmpty) ...[
-          const SizedBox(height: 6),
+          const SizedBox(height: 10),
           Wrap(
             spacing: 6,
             children: [
@@ -1323,7 +2499,10 @@ class _EditorScreenState extends State<EditorScreen> {
                 OptionChip(
                   label: project.texts[i].text,
                   selected: _selectedText == i,
-                  onTap: () => setState(() => _selectedText = i),
+                  onTap: () => setState(() {
+                    _selectedText = i;
+                    _activeKfText = null;
+                  }),
                 ),
             ],
           ),
@@ -1332,7 +2511,335 @@ class _EditorScreenState extends State<EditorScreen> {
     );
   }
 
+  Widget _musicPanel() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const PanelTitle('Music'),
+        if (project.musicPath == null)
+          OutlinedButton.icon(
+            onPressed: _pickMusic,
+            icon: const Icon(Icons.music_note),
+            label: const Text('Add music from device'),
+          )
+        else ...[
+          Row(
+            children: [
+              const Icon(Icons.music_note, color: EdivisonTheme.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  project.musicName ?? 'Song',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.delete_outline),
+                onPressed: () async {
+                  _pushUndo();
+                  setState(() {
+                    project.musicPath = null;
+                    project.musicName = null;
+                    _musicSourcePath = null;
+                  });
+                  await _musicPlayer.stop();
+                  await _save();
+                },
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text('Music volume', style: TextStyle(fontSize: 13)),
+          Slider(
+            value: project.musicVolume,
+            min: 0,
+            max: 1,
+            onChanged: (v) {
+              setState(() => project.musicVolume = v);
+              _musicPlayer.setVolume(v);
+            },
+            onChangeEnd: (_) => _save(),
+          ),
+          PanelSlider(
+            label: 'Trim start',
+            value: project.musicTrimStartMs.toDouble(),
+            min: 0,
+            max: 60000,
+            valueLabel:
+                '${(project.musicTrimStartMs / 1000).toStringAsFixed(1)}s',
+            onChanged: (v) =>
+                setState(() => project.musicTrimStartMs = v.round()),
+            onChangeEnd: (_) async {
+              await _save();
+              await _syncAudio(playing: _isPlaying);
+            },
+          ),
+          PanelSlider(
+            label: 'Starts at',
+            value: project.musicOffsetMs.toDouble(),
+            min: 0,
+            max: 30000,
+            valueLabel:
+                '${(project.musicOffsetMs / 1000).toStringAsFixed(1)}s',
+            onChanged: (v) =>
+                setState(() => project.musicOffsetMs = v.round()),
+            onChangeEnd: (_) async {
+              await _save();
+              await _syncAudio(playing: _isPlaying);
+            },
+          ),
+          const Text(
+            'Music plays in the preview too, synced to the playhead.',
+            style: TextStyle(color: EdivisonTheme.textMuted, fontSize: 12),
+          ),
+        ],
+        const SizedBox(height: 14),
+        const PanelTitle('Voiceover'),
+        if (project.voiceoverPath == null && !_recording)
+          OutlinedButton.icon(
+            onPressed: _toggleVoiceoverRecord,
+            icon: const Icon(Icons.mic, size: 18),
+            label: const Text('Record voiceover'),
+          )
+        else ...[
+          Row(
+            children: [
+              Icon(
+                _recording ? Icons.stop_circle : Icons.mic,
+                color: _recording ? Colors.red : EdivisonTheme.accent,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _recording
+                      ? 'Recording… tap Stop when done.'
+                      : 'Voiceover recorded',
+                  style: const TextStyle(fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (!_recording)
+                IconButton(
+                  icon: const Icon(Icons.delete_outline),
+                  onPressed: () async {
+                    _pushUndo();
+                    setState(() {
+                      project.voiceoverPath = null;
+                      _voiceoverSourcePath = null;
+                    });
+                    await _voiceoverPlayer.stop();
+                    await _save();
+                  },
+                ),
+            ],
+          ),
+          if (_recording)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: ElevatedButton.icon(
+                onPressed: _toggleVoiceoverRecord,
+                icon: const Icon(Icons.stop),
+                label: const Text('Stop recording'),
+              ),
+            )
+          else
+            PanelSlider(
+              label: 'Volume',
+              value: project.voiceoverVolume,
+              min: 0,
+              max: 1,
+              onChanged: (v) {
+                setState(() => project.voiceoverVolume = v);
+                _voiceoverPlayer.setVolume(v);
+              },
+              onChangeEnd: (_) => _save(),
+            ),
+        ],
+        if (project.audioTracks.isNotEmpty) ...[
+          const SizedBox(height: 14),
+          const PanelTitle('Detached audio tracks'),
+          for (var i = 0; i < project.audioTracks.length; i++)
+            Column(
+              children: [
+                Row(
+                  children: [
+                    const Icon(Icons.audio_file,
+                        color: EdivisonTheme.accent, size: 18),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        'Track ${i + 1} • starts ${_fmt(project.audioTracks[i].startMs.toDouble())}',
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline, size: 18),
+                      onPressed: () async {
+                        _pushUndo();
+                        setState(() => project.audioTracks.removeAt(i));
+                        await _ensureTrackPlayers();
+                        await _save();
+                      },
+                    ),
+                  ],
+                ),
+                PanelSlider(
+                  label: 'Volume',
+                  value: project.audioTracks[i].volume,
+                  min: 0,
+                  max: 1,
+                  onChanged: (v) => setState(
+                    () => project.audioTracks[i].volume = v,
+                  ),
+                  onChangeEnd: (_) => _save(),
+                ),
+              ],
+            ),
+        ],
+      ],
+    );
+  }
+
+  Widget _speedPanel(VideoClip clip) {
+    final trimLen = clip.trimEndMs - clip.trimStartMs;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const PanelTitle('Speed — this clip'),
+        if (clip.speedSegments.isEmpty) ...[
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final speed in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0])
+                OptionChip(
+                  label: '${speed}x',
+                  selected: clip.speed == speed,
+                  onTap: () async {
+                    _pushUndo();
+                    setState(() => clip.speed = speed);
+                    await _controller?.setPlaybackSpeed(speed);
+                    await _save();
+                  },
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          const Text(
+            'Or split the clip into speed segments below.',
+            style: TextStyle(color: EdivisonTheme.textMuted, fontSize: 12),
+          ),
+        ] else ...[
+          const Text(
+            'Speed segments (times are inside the trimmed clip). '
+            'The single speed above is ignored while segments exist.',
+            style: TextStyle(color: EdivisonTheme.textMuted, fontSize: 12),
+          ),
+          const SizedBox(height: 8),
+          for (var i = 0; i < clip.speedSegments.length; i++)
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '${_fmt(clip.speedSegments[i].startMs.toDouble())} — '
+                        '${_fmt(clip.speedSegments[i].endMs.toDouble())} • '
+                        '${clip.speedSegments[i].speed}x',
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.delete_outline, size: 18),
+                      onPressed: () async {
+                        _pushUndo();
+                        setState(() => clip.speedSegments.removeAt(i));
+                        await _save();
+                      },
+                    ),
+                  ],
+                ),
+                Slider(
+                  value: clip.speedSegments[i].speed.clamp(0.25, 2.0),
+                  min: 0.25,
+                  max: 2.0,
+                  divisions: 7,
+                  label: '${clip.speedSegments[i].speed}x',
+                  onChanged: (v) => setState(
+                    () => clip.speedSegments[i] = SpeedSegment(
+                      startMs: clip.speedSegments[i].startMs,
+                      endMs: clip.speedSegments[i].endMs,
+                      speed: v,
+                    ),
+                  ),
+                  onChangeEnd: (_) => _save(),
+                ),
+              ],
+            ),
+        ],
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: () async {
+            // Split at the playhead (in trimmed-clip source ms).
+            final localOut = _playheadMs - _clipStartMs(_selectedClip);
+            final srcMs = (localOut * clip.speed)
+                .round()
+                .clamp(300, trimLen - 300);
+            if (srcMs <= 300 || srcMs >= trimLen - 300) {
+              _snack('Move the playhead inside the clip to add a segment.');
+              return;
+            }
+            _pushUndo();
+            setState(() {
+              final segs = clip.speedSegments;
+              // Trim any segment containing srcMs, drop later ones.
+              final kept = <SpeedSegment>[];
+              for (final s in segs) {
+                if (s.startMs >= srcMs) continue;
+                if (s.endMs > srcMs) {
+                  kept.add(SpeedSegment(
+                    startMs: s.startMs,
+                    endMs: srcMs,
+                    speed: s.speed,
+                  ));
+                } else {
+                  kept.add(s);
+                }
+              }
+              kept.add(SpeedSegment(
+                startMs: srcMs,
+                endMs: trimLen,
+                speed: 1.0,
+              ));
+              clip.speedSegments = kept;
+            });
+            await _save();
+          },
+          icon: const Icon(Icons.add, size: 18),
+          label: const Text('Add segment at playhead'),
+        ),
+        if (clip.speedSegments.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: OutlinedButton.icon(
+              onPressed: () async {
+                _pushUndo();
+                setState(() => clip.speedSegments = <SpeedSegment>[]);
+                await _save();
+              },
+              icon: const Icon(Icons.clear, size: 18),
+              label: const Text('Clear segments (use single speed)'),
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget _stickerPanel() {
+    final selected =
+        _selectedSticker != null && _selectedSticker! < project.stickers.length
+            ? project.stickers[_selectedSticker!]
+            : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1344,6 +2851,7 @@ class _EditorScreenState extends State<EditorScreen> {
             for (final emoji in _stickerEmojis)
               GestureDetector(
                 onTap: () async {
+                  _pushUndo();
                   final start = _playheadMs.round();
                   setState(() {
                     project.stickers.add(StickerItem(
@@ -1353,6 +2861,7 @@ class _EditorScreenState extends State<EditorScreen> {
                           .clamp(0, project.totalMs.round()),
                     ));
                     _selectedSticker = project.stickers.length - 1;
+                    _activeKfSticker = null;
                   });
                   await _save();
                 },
@@ -1363,32 +2872,78 @@ class _EditorScreenState extends State<EditorScreen> {
               ),
           ],
         ),
-        if (_selectedSticker != null &&
-            _selectedSticker! < project.stickers.length) ...[
+        if (selected != null) ...[
           const SizedBox(height: 12),
+          PanelSlider(
+            label: 'Size',
+            value: selected.size,
+            min: 60,
+            max: 240,
+            valueLabel: selected.size.round().toString(),
+            onChanged: (v) => setState(() => selected.size = v),
+            onChangeEnd: (_) => _save(),
+          ),
+          PanelSlider(
+            label: 'Starts',
+            value: selected.startMs.toDouble().clamp(0, project.totalMs),
+            min: 0,
+            max: project.totalMs > 0 ? project.totalMs : 1,
+            valueLabel: _fmt(selected.startMs.toDouble()),
+            onChanged: (v) => setState(() {
+              selected.startMs = v.round();
+              if (selected.endMs <= selected.startMs) {
+                selected.endMs = (selected.startMs + 1000)
+                    .clamp(0, project.totalMs.round());
+              }
+            }),
+            onChangeEnd: (_) => _save(),
+          ),
+          PanelSlider(
+            label: 'Ends',
+            value: selected.endMs.toDouble().clamp(0, project.totalMs),
+            min: 0,
+            max: project.totalMs > 0 ? project.totalMs : 1,
+            valueLabel: _fmt(selected.endMs.toDouble()),
+            onChanged: (v) => setState(() {
+              selected.endMs = v.round();
+              if (selected.endMs <= selected.startMs) {
+                selected.startMs = math.max(0, selected.endMs - 1000);
+              }
+            }),
+            onChangeEnd: (_) => _save(),
+          ),
+          const SizedBox(height: 6),
+          _keyframeSection(
+            keyframes: selected.keyframes,
+            active: _activeKfSticker,
+            onActive: (i) => setState(() => _activeKfSticker = i),
+            onAdd: () => _addKeyframeForSticker(selected),
+            startMs: selected.startMs,
+            onDelete: () async {
+              if (_activeKfSticker == null) return;
+              _pushUndo();
+              setState(() {
+                selected.keyframes.removeAt(_activeKfSticker!);
+                _activeKfSticker = null;
+              });
+              await _save();
+            },
+          ),
+          const SizedBox(height: 8),
           Row(
             children: [
-              const Text('Size', style: TextStyle(fontSize: 13)),
-              Expanded(
-                child: Slider(
-                  value: project.stickers[_selectedSticker!].size,
-                  min: 60,
-                  max: 240,
-                  onChanged: (v) => setState(
-                    () => project.stickers[_selectedSticker!].size = v,
-                  ),
-                  onChangeEnd: (_) => _save(),
-                ),
-              ),
-              IconButton(
-                icon: const Icon(Icons.delete_outline),
+              OutlinedButton.icon(
                 onPressed: () async {
+                  _pushUndo();
                   setState(() {
                     project.stickers.removeAt(_selectedSticker!);
                     _selectedSticker = null;
+                    _activeKfSticker = null;
                   });
                   await _save();
                 },
+                icon: const Icon(Icons.delete_outline, size: 18),
+                label: const Text('Delete sticker'),
               ),
             ],
           ),

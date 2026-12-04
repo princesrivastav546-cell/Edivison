@@ -1,9 +1,15 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 
 import 'screens/home_screen.dart';
 import 'theme.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  // Required once so the export foreground service can talk to the UI
+  // isolate (see ExportForeground). Best-effort: exports still run if
+  // the service itself fails to start.
+  FlutterForegroundTask.initCommunicationPort();
   runApp(const EdivisonApp());
 }
 

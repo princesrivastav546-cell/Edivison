@@ -73,8 +73,24 @@ class FfmpegService {
     return streams.any((s) => s.getType() == 'audio');
   }
 
+  /// Extracts the audio track of [videoPath] into an AAC file at
+  /// [outPath]. Returns true on success. Used for detached-audio
+  /// editing (the extracted file can be mixed back in as an audio track).
+  static Future<bool> extractAudio(String videoPath, String outPath) async {
+    final session = await FFmpegKit.execute(
+      '-y -i ${_quote(videoPath)} -vn -ac 2 -ar 44100 -c:a aac '
+      '${_quote(outPath)}',
+    );
+    final rc = await session.getReturnCode();
+    return ReturnCode.isSuccess(rc) && await File(outPath).exists();
+  }
+
   /// Finds a readable TTF font on the device for FFmpeg drawtext.
   /// Android system fonts live in /system/fonts.
+  ///
+  /// Kept for compatibility / diagnostics only — export no longer relies
+  /// on it (see VideoExporter, which loads a bundled font from assets,
+  /// P0-13/P0-14). A system font is never guaranteed to exist.
   static Future<String?> findSystemFont() async {
     const candidates = <String>[
       '/system/fonts/Roboto-Regular.ttf',

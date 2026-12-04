@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 
@@ -53,7 +55,14 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _newProject() async {
     final picked = await ImagePicker().pickVideo(source: ImageSource.gallery);
     if (picked == null) return;
-    final duration = await FfmpegService.getDurationMs(picked.path) ?? 0;
+    // Copy into app storage so the project survives gallery/cache cleanup.
+    var videoPath = picked.path;
+    try {
+      videoPath = await ProjectStore.copyMediaToAppStorage(picked.path);
+    } catch (_) {
+      // Fall back to the picked path if the copy fails.
+    }
+    final duration = await FfmpegService.getDurationMs(videoPath) ?? 0;
     if (duration <= 0) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -62,9 +71,9 @@ class _HomeScreenState extends State<HomeScreen> {
       }
       return;
     }
-    final clip = VideoClip(path: picked.path, durationMs: duration);
+    final clip = VideoClip(path: videoPath, durationMs: duration);
     clip.thumbnailPath = await FfmpegService.makeThumbnail(
-      picked.path,
+      videoPath,
       (duration / 2).round(),
     );
     final project = ProjectData(
@@ -109,6 +118,46 @@ class _HomeScreenState extends State<HomeScreen> {
       await ProjectStore.save(project);
       _reload();
     }
+  }
+
+  Future<void> _duplicateProject(ProjectData project) async {
+    try {
+      final data = Map<String, dynamic>.from(project.toJson());
+      data['id'] = ProjectStore.newId();
+      data['name'] = 'Copy of ${project.name}';
+      final copy = ProjectData.fromJson(data);
+      await ProjectStore.save(copy);
+      _reload();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Duplicated as "${copy.name}".')),
+        );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Could not duplicate project.')),
+        );
+      }
+    }
+  }
+
+  Widget _projectThumb(ProjectData project) {
+    final thumb = project.clips.isNotEmpty
+        ? project.clips.first.thumbnailPath
+        : null;
+    final file = thumb != null ? File(thumb) : null;
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        width: 56,
+        height: 44,
+        color: EdivisonTheme.accentSoft,
+        child: file != null && file.existsSync()
+            ? Image.file(file, fit: BoxFit.cover)
+            : const Icon(Icons.movie, color: EdivisonTheme.accentDark),
+      ),
+    );
   }
 
   @override
@@ -265,18 +314,7 @@ class _HomeScreenState extends State<HomeScreen> {
         side: const BorderSide(color: EdivisonTheme.track),
       ),
       child: ListTile(
-        leading: Container(
-          width: 44,
-          height: 44,
-          decoration: BoxDecoration(
-            color: EdivisonTheme.accentSoft,
-            borderRadius: BorderRadius.circular(10),
-          ),
-          child: const Icon(
-            Icons.movie,
-            color: EdivisonTheme.accentDark,
-          ),
-        ),
+        leading: _projectThumb(project),
         title: Text(
           project.name,
           style: const TextStyle(fontWeight: FontWeight.w600),
@@ -291,6 +329,8 @@ class _HomeScreenState extends State<HomeScreen> {
           onSelected: (value) async {
             if (value == 'rename') {
               _renameProject(project);
+            } else if (value == 'duplicate') {
+              _duplicateProject(project);
             } else if (value == 'delete') {
               await ProjectStore.delete(project.id);
               _reload();
@@ -298,6 +338,7 @@ class _HomeScreenState extends State<HomeScreen> {
           },
           itemBuilder: (context) => const [
             PopupMenuItem(value: 'rename', child: Text('Rename')),
+            PopupMenuItem(value: 'duplicate', child: Text('Duplicate')),
             PopupMenuItem(value: 'delete', child: Text('Delete')),
           ],
         ),

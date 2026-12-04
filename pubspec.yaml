@@ -1,7 +1,7 @@
 name: edivison
 description: "Edivison — a simple, VN-style video editor for Android. Trim, split, filters, text, music, speed, stickers and 1080p export. Free, no account, no watermark."
 publish_to: "none"
-version: 1.0.0+1
+version: 1.1.0+2
 
 environment:
   sdk: ">=3.10.0 <4.0.0"
@@ -31,6 +31,10 @@ dependencies:
   # exporter uses for H.264 encoding. Because of that, Edivison is
   # distributed under GPL-3.0 — its source code is public on GitHub.
   ffmpeg_kit_flutter_new: ^4.7.2
+  audioplayers: ^6.8.1
+  wakelock_plus: ^1.5.2
+  flutter_foreground_task: ^11.0.3
+  record: ^7.2.0
 
 dev_dependencies:
   flutter_test:
@@ -39,3 +43,30 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+
+  # Bundled fonts. These are used by the editor UI AND by FFmpeg drawtext
+  # at export (P0-13: a system font is never guaranteed on a phone, so the
+  # export must not silently drop text when none is found). Roboto is the
+  # default; DejaVu has the broadest Latin coverage; Noto Sans Devanagari
+  # covers Hindi text.
+  fonts:
+    - family: Roboto
+      fonts:
+        - asset: assets/fonts/Roboto-Regular.ttf
+        - asset: assets/fonts/Roboto-Bold.ttf
+          weight: 700
+    - family: DejaVuSans
+      fonts:
+        - asset: assets/fonts/DejaVuSans.ttf
+    - family: NotoSansDevanagari
+      fonts:
+        - asset: assets/fonts/NotoSansDevanagari-Regular.ttf
+        - asset: assets/fonts/NotoSansDevanagari-Bold.ttf
+          weight: 700
+
+  assets:
+    - assets/fonts/Roboto-Regular.ttf
+    - assets/fonts/Roboto-Bold.ttf
+    - assets/fonts/DejaVuSans.ttf
+    - assets/fonts/NotoSansDevanagari-Regular.ttf
+    - assets/fonts/NotoSansDevanagari-Bold.ttf
